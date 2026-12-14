@@ -1,79 +1,110 @@
-# FetchTV-Helpers
-Useful tools for FetchTV
-Tested with Python 3.7, requires at least Python 3.6.
+# FetchTV Helpers
 
-## fetchtv_upnp.py
-This script was created to allow me to download free-to-air recordings from Fetch to folders to allow streaming through Plex.
-It can also be used to query recording information on the FetchTV server.
+Browse a Fetch box over UPnP/DLNA and copy free-to-air recordings to a local
+folder for Plex or another media player. The tool runs on your local network
+without Fetch account credentials. It saves the original MPEG stream and leaves
+the recording on the box.
 
-I use comskip and comchap/comcut to remove the commercials and ffmpeg to transcode the files.
+## Quick start
 
-### Install:
-Recommended to use Python 3.7 or higher.
-Install the required dependencies.
+Use Python 3.12 or newer. From the repository root on Linux or macOS, run
 
-```pip install -r requirements.txt```
-
-### Functions:
-- Autodiscover FetchTV DLNA server
-- View server information
-- List all recordings, or matches for specified shows or titles
-- Save only new recordings, or save everything that matches shows or titles
-- Get responses as JSON. This includes additional item attributes, e.g. file size, duration, type (episode or movie), description
-
-### Usage:
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install .
+fetchtv-upnp --info
+fetchtv-upnp --recordings --shows
 ```
-fetchtv_upnp.py <command> <options>
 
-e.g.
---> Display Fetch Server details
-fetchtv_upnp.py --info
+On Windows, create the environment with `py -m venv .venv` and activate it in
+PowerShell with `.\.venv\Scripts\Activate.ps1`. You can also use
+`python -m pip install -r requirements.txt` and run `python fetchtv_upnp.py`
+with the same arguments.
 
---> List all available recorded shows (doesn't include episodes)
-fetchtv_upnp.py --recordings --ip=192.168.1.10 --port=49152 --shows
+Discovery needs multicast access to the box. If it fails, specify the box's
+LAN address with `--ip`. The default port is 49152. Use only trusted devices
+and networks.
 
---> List only recordings that haven't been saved
-fetchtv_upnp.py --recordings --new --ip=192.168.1.10 --port=49152
+## Browse and download
 
---> Return responses as JSON
-fetchtv_upnp.py --recordings --json --ip=192.168.1.10 --port=49152
+Replace the example address and directory with your own.
 
---> List all available recorded items (all shows and episodes)
-fetchtv_upnp.py --recordings --ip=192.168.1.10 --port=49152
+```sh
+fetchtv-upnp --info --ip 192.168.1.10 --port 49152
+fetchtv-upnp --recordings --json --ip 192.168.1.10
+fetchtv-upnp --isrecording --ip 192.168.1.10
+fetchtv-upnp --recordings --new --history-dir ./recordings
+fetchtv-upnp --recordings --save ./recordings
+fetchtv-upnp --recordings --folder "2 Broke Girls" --title "S4 E12,S4 E13" --save ./recordings
+fetchtv-upnp --recordings --exclude "News,Sport" --save ./recordings
+```
 
---> Save any new recordings to C:\\Temp
-fetchtv_upnp.py --recordings --ip=192.168.1.10 --port=49152 --save="C:\\temp"
+- `--shows` lists folders. `--recordings` includes individual episodes.
+- `--folder`, `--exclude` and `--title` accept comma-separated, case-insensitive substrings.
+- `--isrecording` checks matching streams individually and may take a while.
+- `--new` filters by saved recording ID. Point `--history-dir` at the previous
+  download directory. It defaults to the current directory. When saving,
+  the tool always uses the destination's history.
+- `--save` skips saved IDs automatically. **`--overwrite` replaces existing
+  files** and ignores saved IDs. Use narrow filters with this option.
+- `--json` writes one JSON document to standard output for valid commands.
+  Diagnostics go to standard error. Exit codes are 0 for success, 1 for a
+  failed operation and 2 for invalid arguments.
 
---> Save any new recordings to C:\\Temp apart from 2 Broke Girls
-fetchtv_upnp.py --recordings --ip=192.168.1.10 --port=49152 --save="C:\\temp" --exclude="2 Broke Girls"
+## Downloads and upgrades
 
---> Save any new episodes for the show 2 Broke Girls to C:\\Temp
-fetchtv_upnp.py --recordings --ip=192.168.1.10 --port=49152 --folder="2 Broke Girls" --save="C:\\temp"
+Keep `fetchtv_save_list.json` in the download directory. Back it up before
+upgrading. The first successful save converts the previous jsonpickle history
+to plain JSON while preserving the IDs. Older clients cannot read the new format.
+History tracks IDs, so deleting a local video does not mark it as new.
 
---> Save episode containing 'S4 E12' for the show 2 Broke Girls to C:\\Temp
-fetchtv_upnp.py --recordings --ip=192.168.1.10 --port=49152 --overwrite --folder="2 Broke Girls" --title="S4 E12" --save="C:\\temp"
+Only one save can run per destination. Downloads use a temporary `.part`
+file. Interrupted streams and connection failures get up to three attempts,
+starting from the beginning. The tool checks the response length before
+replacing a file and updating history. Missing or inaccurate lengths cause a
+failed download. A recording still in progress is skipped until a later run.
 
---> Save episode containing 'S4 E12' or 'S4 E13' for the show 2 Broke Girls to C:\\Temp
-fetchtv_upnp.py --recordings --ip=192.168.1.10 --port=49152 --overwrite --folder="2 Broke Girls" --title="S4 E12, S4 E13" --save="C:\\temp"
+If an older version left a `.mpeg.lock` file, confirm no transfer is active
+and move the old partial file aside before retrying. The separate
+`fetchtv_save_list.json.lock` is managed automatically.
 
---> List anything currently recording 
-fetchtv_upnp.py --isrecording --ip=192.168.1.10 --port=49152
+## Docker Compose
 
-Commands:
---help        --> Display this help
---info        --> Attempts auto-discovery and returns the Fetch Servers details
---recordings  --> List or save recordings
---shows       --> List the names of shows with available recordings
---isrecording --> List any items that are currently recording. If no filtering is specified this will scan all
-                  items on the Fetch server so it can take some time
+This is a one-shot job. Compose uses an explicit IP because multicast discovery
+may be unavailable inside the container. From the checkout on Linux, create a
+writable directory and put these settings in a local `.env` file.
 
-Options:
---ip=<ip_address>             --> Specify the IP Address of the Fetch Server, if auto-discovery fails
---port=<port>                 --> Specify the port of the Fetch Server, if auto-discovery fails, normally 49152
---overwrite                   --> Will save and overwrite any existing files
---save=<path>                 --> Save recordings to the specified path
---folder="<text>[,<text>]"    --> Only return recordings where the folder contains the specified text
---exclude="<text>[,<text>]"   --> Don't download folders containing the specified text
---title="<text>[,<text>]"     --> Only return recordings where the item contains the specified text
---json                        --> Output show/recording/save results in JSON
+```dotenv
+FETCHTV_IP=192.168.1.10
+FETCHTV_PORT=49152
+RECORDINGS_DIR=./recordings
+FETCH_UID=1000
+FETCH_GID=1000
+```
+
+Set the UID and GID to the output of `id -u` and `id -g` for the account that
+owns the directory. For Plex, set `RECORDINGS_DIR` to the host's media folder.
+
+```sh
+mkdir -p recordings
+docker compose build
+docker compose run --rm fetch
+```
+
+To download new recordings hourly, add a line like this to your crontab.
+Replace the checkout path and ensure the account can run Docker.
+
+```cron
+15 * * * * cd /path/to/FetchTV-Helpers && docker compose run --rm -T fetch >> "$HOME/fetchtv-download.log" 2>&1
+```
+
+## Tests
+
+Run `python -m unittest discover` for offline tests. The live suite requires
+a reachable box with recorded shows and can download media to temporary storage.
+It runs only when explicitly enabled.
+
+```sh
+FETCHTV_LIVE_TESTS=1 FETCHTV_IP=192.168.1.10 FETCHTV_PORT=49152 python -m unittest tests.test_fetchtv_integration
 ```

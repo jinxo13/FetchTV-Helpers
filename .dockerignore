@@ -1,0 +1,6 @@
+*
+!requirements.txt
+!helpers/
+!helpers/*.py
+!fetchtv_upnp.py
+**/__pycache__/

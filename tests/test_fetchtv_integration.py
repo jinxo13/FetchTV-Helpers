@@ -1,11 +1,9 @@
 import os
 import tempfile
 import unittest
-from os.path import join, dirname
-from dotenv import load_dotenv
+from unittest.mock import Mock, patch
 
 import fetchtv_upnp as fetchtv
-from mock import Mock, patch
 
 OPTION_IP = '--ip'
 OPTION_PORT = '--port'
@@ -25,13 +23,9 @@ CMD_HELP = '--help'
 
 # Local settings to test
 # Change these to valid settings to test local integration
-SAVE_FOLDER = tempfile.gettempdir()
-
-dotenv_path = join(dirname(__file__), '.env')
-load_dotenv(dotenv_path)
-
+SAVE_FOLDER = None
 FETCHTV_IP = os.getenv("FETCHTV_IP")
-FETCHTV_PORT = int(os.getenv("FETCHTV_PORT"))
+FETCHTV_PORT = os.getenv("FETCHTV_PORT", "49152")
 
 VAL_IP = f'{OPTION_IP}={FETCHTV_IP}'
 VAL_PORT = f'{OPTION_PORT}={FETCHTV_PORT}'
@@ -39,13 +33,15 @@ VAL_PORT = f'{OPTION_PORT}={FETCHTV_PORT}'
 SHOW_INFO = {"SHOW_ONE": "", "SHOW_TWO": "", "SHOW_ONE_EP_ONE": "", "SHOW_ONE_EP_TWO": ""}
 
 
+@unittest.skipUnless(os.getenv("FETCHTV_LIVE_TESTS") == "1" and FETCHTV_IP,
+                     "Set FETCHTV_LIVE_TESTS=1 and FETCHTV_IP to test a live box")
 class TestUpnp(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        json_files = SAVE_FOLDER + os.path.sep + fetchtv.SAVE_FILE
-        if os.path.exists(json_files):
-            os.remove(json_files)
+        global SAVE_FOLDER, FETCHTV_PORT
+        SAVE_FOLDER = cls.enterClassContext(tempfile.TemporaryDirectory())
+        FETCHTV_PORT = int(FETCHTV_PORT)
         fetch_server = fetchtv.discover_fetch(ip=FETCHTV_IP, port=FETCHTV_PORT)
         recordings = fetchtv.get_fetch_recordings(fetch_server, fetchtv.Options(''))
 

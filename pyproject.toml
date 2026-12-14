@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fetchtv-helpers"
+version = "0.1.0"
+description = "Discover Fetch boxes and download free-to-air recordings over UPnP"
+readme = "README.md"
+requires-python = ">=3.12"
+license-files = ["LICENSE"]
+dynamic = ["dependencies"]
+
+[project.scripts]
+fetchtv-upnp = "fetchtv_upnp:main"
+
+[tool.setuptools]
+py-modules = ["fetchtv_upnp"]
+packages = ["helpers"]
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}
