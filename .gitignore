@@ -134,3 +134,6 @@ dmypy.json
 /sonar-project.properties
 /.scannerwork/report-task.txt
 /.scannerwork/.sonar_lock
+
+/recordings/
+/fetchtv_save_list.json*

@@ -1,9 +1,10 @@
 import json
 import os
-import unittest
-import fetchtv_upnp as fetchtv
 import tempfile
-from mock import Mock, patch, mock_open
+import unittest
+from unittest.mock import Mock, mock_open, patch
+
+import fetchtv_upnp as fetchtv
 import helpers.upnp as upnp
 
 OPTION_IP = '--ip'
@@ -39,8 +40,8 @@ def get_file(filename):
 def mock_get(p_url, timeout=0, stream=False):
     result = Mock()
     result.__enter__ = Mock(return_value=result)
-    result.__exit__ = Mock()
-    result.iter_content = Mock(return_value='0')
+    result.__exit__ = Mock(return_value=False)
+    result.iter_content = Mock(return_value=[b"12345"])
     result.status_code = 200
     # Simulate a recording item
     if p_url == 'http://192.168.1.147:49152/web/903106340':
@@ -59,8 +60,8 @@ def mock_get(p_url, timeout=0, stream=False):
 def mock_get_recording(p_url, timeout=0, stream=False):
     result = Mock()
     result.__enter__ = Mock(return_value=result)
-    result.__exit__ = Mock()
-    result.iter_content = Mock(return_value='0')
+    result.__exit__ = Mock(return_value=False)
+    result.iter_content = Mock(return_value=[b"12345"])
     result.status_code = 200
     result.headers = {'content-length': fetchtv.MAX_OCTET}
     response_dir = os.path.dirname(__file__) + os.path.sep + 'responses' + os.path.sep
@@ -71,10 +72,10 @@ def mock_get_recording(p_url, timeout=0, stream=False):
     return result
 
 
-def mock_post(p_url, data, headers):
+def mock_post(p_url, data, headers, timeout):
     result = Mock()
     result.__enter__ = Mock()
-    result.__exit__ = Mock()
+    result.__exit__ = Mock(return_value=False)
     result.status_code = 200
 
     response_dir = os.path.dirname(__file__) + os.path.sep + 'responses' + os.path.sep
@@ -139,7 +140,7 @@ class TestOptions(unittest.TestCase):
         self.assertEqual(True, options.info)
 
     def test_option_strip_save(self):
-        options = fetchtv.Options([f'{OPTION_SAVE}]=fred' + os.path.sep])
+        options = fetchtv.Options([f'{OPTION_SAVE}=fred' + os.path.sep])
         self.assertEqual(options.save, 'fred')
 
     def test_option_single_value(self):
@@ -278,7 +279,7 @@ class TestSaveRecordings(unittest.TestCase):
     def test_already_saving_recording(self):
         fetch_server = Mock()
         fetch_server.url = URL_DUMMY
-        temp_dir = tempfile.gettempdir()
+        temp_dir = self.enterContext(tempfile.TemporaryDirectory())
         options = fetchtv.Options([CMD_RECORDINGS,
                                    f'{OPTION_FOLDER}="{SHOW_ONE}"',
                                    f'{OPTION_TITLE}="{SHOW_ONE_EP_ONE}"',
@@ -306,48 +307,28 @@ class TestDownloadFile(unittest.TestCase):
     def test_save_item(self):
         # Test download works when item is not recording
 
-        temp_dir = tempfile.gettempdir()
+        temp_dir = self.enterContext(tempfile.TemporaryDirectory())
         temp_file = f'{temp_dir}{os.path.sep}test.txt'
 
-        mock_file = mock_open(read_data='xxx')
-        mock_location = Mock()
-        mock_location.url = URL_DUMMY
-        with patch('requests.get', mock_get):
-            with patch('fetchtv_upnp.open', mock_file):
-                with patch('fetchtv_upnp.os.rename', Mock()):
-                    self.assertTrue(fetchtv.download_file(mock_location, temp_file, {}))
-
-        # Test download skips when item is recording
+        item = Mock(url=URL_DUMMY)
+        self.assertTrue(fetchtv.download_file(item, temp_file, {}))
+        with open(temp_file, 'rb') as saved:
+            self.assertEqual(saved.read(), b'12345')
         with patch('requests.get', mock_get_recording):
-            with patch('fetchtv_upnp.open', mock_file):
-                with patch('fetchtv_upnp.os.rename', Mock()):
-                    self.assertFalse(fetchtv.download_file(mock_location, temp_file, {}))
+            self.assertFalse(fetchtv.download_file(item, temp_file, {}))
 
     def test_save_item_json(self):
-        # Test download works when item is not recording
-
-        temp_dir = tempfile.gettempdir()
-        temp_file = f'{temp_dir}{os.path.sep}test.txt'
-
-        mock_file = mock_open(read_data='xxx')
-        mock_location = Mock()
-        mock_location.url = URL_DUMMY
-        with patch('requests.get', mock_get):
-            with patch('fetchtv_upnp.open', mock_file):
-                with patch('fetchtv_upnp.os.rename', Mock()):
-                    result = {}
-                    self.assertTrue(fetchtv.download_file(mock_location, temp_file, result))
-
-        # Test download skips when item is recording
+        temp_dir = self.enterContext(tempfile.TemporaryDirectory())
+        temp_file = os.path.join(temp_dir, 'test.txt')
+        item = Mock(url=URL_DUMMY)
+        result = {}
+        self.assertTrue(fetchtv.download_file(item, temp_file, result))
         with patch('requests.get', mock_get_recording):
-            with patch('fetchtv_upnp.open', mock_file):
-                with patch('fetchtv_upnp.os.rename', Mock()):
-                    result = {}
-                    self.assertFalse(fetchtv.download_file(mock_location, temp_file, result))
-                    self.assertTrue('warning' in result.keys())
+            self.assertFalse(fetchtv.download_file(item, temp_file, result))
+            self.assertIn('warning', result)
 
     def test_lock_file_writing(self):
-        temp_dir = tempfile.gettempdir()
+        temp_dir = self.enterContext(tempfile.TemporaryDirectory())
         temp_file = f'{temp_dir}{os.path.sep}test.txt'
         try:
             with open(f'{temp_file}.lock', 'x') as f:
@@ -360,7 +341,7 @@ class TestDownloadFile(unittest.TestCase):
             os.remove(f'{temp_file}.lock')
 
     def test_io_error(self):
-        temp_dir = tempfile.gettempdir()
+        temp_dir = self.enterContext(tempfile.TemporaryDirectory())
         temp_file = f'{temp_dir}{os.path.sep}test.txt'
         mock_file = mock_open(read_data='xxx')
         mock_file.side_effect = IOError('An IO error')

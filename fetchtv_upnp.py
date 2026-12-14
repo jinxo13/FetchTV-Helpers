@@ -1,226 +1,195 @@
-#!/usr/bin/python
+#!/usr/bin/env python3
+import argparse
 import json
 import os
-import sys
 import re
+import sys
+import tempfile
+import time
+from pathlib import Path
+from pprint import pprint
+from xml.etree.ElementTree import ParseError
 
 import requests
-from datetime import datetime
-import jsonpickle
-from pprint import pprint
-from clint.textui import progress
-from urllib3.exceptions import IncompleteRead
+from filelock import FileLock
 
 import helpers.upnp as upnp
 
-try:
-    from urlparse import urlparse
-except ImportError:
-    from urllib.parse import urlparse
-
 SAVE_FILE = "fetchtv_save_list.json"
 FETCHTV_PORT = 49152
-CONST_LOCK = '.lock'
+CONST_LOCK = ".lock"
 MAX_FILENAME = 255
-REQUEST_TIMEOUT = 5
 MAX_OCTET = 4398046510080
+DOWNLOAD_TIMEOUT = (5, 60)
 
 
 class SavedFiles:
-    """
-    FetchTV recorded items that have already been saved
-    Serialised to and from JSON
-    """
+    """Read legacy jsonpickle dictionaries without instantiating their objects."""
 
-    @staticmethod
-    def load(path):
-        """
-        Instantiate from JSON file, if it exists
-        """
-        with open(path + os.path.sep + SAVE_FILE, "a+") as read_file:
-            read_file.seek(0)
-            content = read_file.read()
-            inst = jsonpickle.loads(content) if content else SavedFiles()
-            inst.path = path
-            return inst
+    def __init__(self, path, files):
+        self.path = path
+        self.files = files
 
-    def __init__(self):
-        self.__files = {}
-        self.path = ''
+    @classmethod
+    def load(cls, directory):
+        path = Path(directory) / SAVE_FILE
+        try:
+            raw = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            raw = ""
+        if not raw:
+            return cls(path, {})
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("Invalid recording history")
+        files = data.get("_SavedFiles__files", data.get("files"))
+        if not isinstance(files, dict) or not all(
+            isinstance(v, str) for v in files.values()
+        ):
+            raise ValueError("Invalid recording history")
+        return cls(path, files)
 
     def add_file(self, item):
-        self.__files[item.id] = item.title
-        # Serialise after each success
-        with open(self.path + os.path.sep + SAVE_FILE, "w") as write_file:
-            write_file.write(jsonpickle.dumps(self))
+        self.files[str(item.id)] = item.title
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=self.path.parent, delete_on_close=False
+        ) as tmp:
+            json.dump({"files": self.files}, tmp)
+            tmp.close()
+            os.replace(tmp.name, self.path)
 
     def contains(self, item):
-        return item.id in self.__files.keys()
+        return str(item.id) in self.files
+
+
+def unquote(value):
+    return value.strip(chr(34) + chr(39))
+
+
+def split_list(value):
+    return [part.strip() for part in unquote(value).split(",") if part.strip()]
 
 
 class Options:
-    PARAM_COMMANDS = ['help', 'info', 'shows', 'recordings', 'isrecording']
-    PARAM_OPTIONS = ['ip', 'port', 'save', 'folder', 'title', 'overwrite', 'exclude', 'new', 'json']
-    PARAM_MULTI_VALUE = ['title', 'folder', 'exclude']
-
     INSTANCE = None
 
     def __init__(self, argv):
-        self.__dict = dict()
-        self.has_command = False
-        self.set_commands(argv)
-        self.set_options(argv)
-
+        parser = argparse.ArgumentParser(
+            add_help=False,
+            allow_abbrev=False,
+            description="Browse and save Fetch TV recordings",
+        )
+        commands = ("help", "info", "shows", "recordings", "isrecording")
+        for name in commands:
+            parser.add_argument("--" + name, action="store_true")
+        parser.add_argument("-h", dest="help", action="store_true")
+        for name in ("ip", "port", "save"):
+            parser.add_argument("--" + name, type=unquote)
+        for name in ("folder", "exclude", "title"):
+            parser.add_argument(
+                "--" + name, type=split_list, help="Comma-separated substrings"
+            )
+        parser.add_argument(
+            "--history-dir", default=".", help="Saved history directory for --new"
+        )
+        parser.add_argument(
+            "--new", action="store_true", help="List only unsaved recordings"
+        )
+        parser.add_argument(
+            "--overwrite", action="store_true", help="Replace existing downloads"
+        )
+        parser.add_argument(
+            "--json", action="store_true", help="Output one JSON document"
+        )
+        # Legacy command flags accepted an ignored value and had fixed precedence.
+        args = [
+            a.partition("=")[0]
+            if a.partition("=")[0] in {"--" + c for c in commands}
+            else a
+            for a in argv
+        ]
+        parser.parse_args(args, namespace=self)
+        selected = next((c for c in commands if getattr(self, c)), None)
+        for name in commands:
+            setattr(self, name, name == selected)
+        self.is_recording = self.isrecording
+        if self.save == "":
+            parser.error("--save requires a directory")
+        if self.new and self.overwrite:
+            parser.error("--new and --overwrite cannot be combined")
         if self.save:
-            self.__dict['save'] = self.save.rstrip(os.path.sep)
+            self.save = os.path.normpath(self.save)
+        self.parser = parser
         Options.INSTANCE = self
-
-    def set_commands(self, argv):
-        """
-        Set commands, only the first one found applies
-        """
-        for opt in self.PARAM_COMMANDS:
-            val = next((arg for arg in argv if arg.startswith('--' + opt)), '')
-            self.__dict[opt] = True if val and not self.has_command else False
-            if not self.has_command and val:
-                self.has_command = True
-
-    def set_options(self, argv):
-        # Set option values
-        for opt in self.PARAM_OPTIONS:
-            val = next((arg for arg in argv if arg.startswith('--' + opt)), '')
-            if not val:
-                self.__dict[opt] = False
-                continue
-            val = str(val).split('=')
-
-            if len(val) == 1:  # No value provided
-                val = True
-            else:
-                val = val[1].strip('"\'')  # Trim any quotes
-
-            # Split any multiple values options
-            if type(val) is str and opt in self.PARAM_MULTI_VALUE:
-                self.__dict[opt] = [item.strip() for item in val.split(',')]
-            else:
-                self.__dict[opt] = val
-
-    @property
-    def help(self):
-        return self.__dict['help']
-
-    @property
-    def info(self):
-        return self.__dict['info']
-
-    @property
-    def ip(self):
-        return self.__dict['ip']
-
-    @property
-    def port(self):
-        return self.__dict['port']
-
-    @property
-    def recordings(self):
-        return self.__dict['recordings']
-
-    @property
-    def is_recording(self):
-        return self.__dict['isrecording']
-
-    @property
-    def save(self):
-        return self.__dict['save']
-
-    @property
-    def folder(self):
-        return self.__dict['folder']
-
-    @property
-    def shows(self):
-        return self.__dict['shows']
-
-    @property
-    def title(self):
-        return self.__dict['title']
-
-    @property
-    def overwrite(self):
-        return self.__dict['overwrite']
-
-    @property
-    def exclude(self):
-        return self.__dict['exclude']
-
-    @property
-    def json(self):
-        return self.__dict['json']
 
 
 def create_valid_filename(filename):
     result = filename.strip()
     # Remove special characters
     for c in '<>:"/\\|?*':
-        result = result.replace(c, '')
+        result = result.replace(c, "")
     # Remove whitespace
-    for c in '\t ':
-        result = result.replace(c, '_')
-    return result[:MAX_FILENAME]
+    for c in "\t ":
+        result = result.replace(c, "_")
+    result = result.rstrip(". ")
+    if not result:
+        raise ValueError("Empty or invalid recording name")
+    return result.encode()[:MAX_FILENAME].decode(errors="ignore")
 
 
 def download_file(item, filename, json_result):
-    """
-    Download the url contents to a file
-    """
-    print_item('Writing: [%s] to [%s]' % (item.title, filename))
-    with requests.get(item.url, stream=True) as r:
-        r.raise_for_status()
-        total_length = int(r.headers.get('content-length'))
-        if total_length == MAX_OCTET:
-            msg = 'Skipping item it\'s currently recording'
-            print_warning(msg, level=2)
-            json_result['warning'] = msg
-            return False
-
+    """Publish only a complete response. Retry interrupted streams from byte zero."""
+    print_item(f"Writing: [{item.title}] to [{filename}]")
+    if os.path.exists(filename + CONST_LOCK):
+        json_result["warning"] = "Already writing (lock file exists)"
+        print_warning(json_result["warning"])
+        return False
+    partial = filename + ".part"
+    for attempt in range(3):
+        owned = False
         try:
-            bytes_written = 0
-            with open(filename + CONST_LOCK, 'xb') as f:
-                for chunk in progress.bar(r.iter_content(chunk_size=8192), expected_size=(total_length / 8192) + 1):
-                    if chunk:  # filter out keep-alive new chunks
-                        f.write(chunk)
-                        bytes_written += len(chunk)
-
+            with requests.get(
+                item.url, stream=True, timeout=DOWNLOAD_TIMEOUT
+            ) as response:
+                response.raise_for_status()
+                expected = int(response.headers.get("content-length", "0"))
+                if expected == MAX_OCTET:
+                    json_result["warning"] = "Skipping current recording"
+                    print_warning(json_result["warning"])
+                    return False
+                if expected <= 0 or response.status_code != 200:
+                    raise ValueError("Missing length or partial response")
+                written = 0
+                with open(partial, "xb") as output:
+                    owned = True
+                    for chunk in response.iter_content(chunk_size=65536):
+                        written += output.write(chunk)
+                if written != expected:
+                    raise requests.exceptions.ChunkedEncodingError(
+                        f"Expected {expected} bytes, received {written}"
+                    )
+            os.replace(partial, filename)
+            return True
         except FileExistsError:
-            msg = 'Already writing (lock file exists) skipping'
-            print_warning(msg, level=2)
-            json_result['warning'] = msg
+            json_result["warning"] = "Already writing (lock file exists)"
             return False
-
-        except IOError as err:
-            handled_error = False
-            try:
-                if isinstance(err.args[0].args[1], IncompleteRead):
-                    # Check if incomplete read is likely due to a bad content-length in the media stream
-                    content_length = int(r.headers.get('content-length'))
-                    actual_length = int(r.raw.tell())
-                    if content_length != actual_length:
-                        msg = f'Handling known issue where content header size {total_length}, doesn\'t match actual size {actual_length}, continuing...'
-                        print_warning(msg, level=2)
-                        json_result['warning'] = msg
-                        handled_error = True
-            except (IndexError, AttributeError):
-                # Some other error occurred
-                pass
-
-            if not handled_error:
-                msg = f'Error writing file: {err}'
-                print_error(msg, level=2)
-                json_result['error'] = msg
+        except (OSError, ValueError) as exc:
+            retryable = isinstance(
+                exc,
+                (
+                    requests.Timeout,
+                    requests.ConnectionError,
+                    requests.exceptions.ChunkedEncodingError,
+                ),
+            )
+            if not retryable or attempt == 2:
+                json_result["error"] = str(exc)
+                print_error(str(exc))
                 return False
-
-        os.rename(filename + CONST_LOCK, filename)
-        return True
+        finally:
+            if owned:
+                Path(partial).unlink(missing_ok=True)
+        time.sleep(2**attempt)
 
 
 def get_fetch_recordings(location, options):
@@ -228,8 +197,10 @@ def get_fetch_recordings(location, options):
     Return all FetchTV recordings, or only for a particular folder if specified
     """
     api_service = upnp.get_services(location)
+    if not api_service:
+        raise upnp.UpnpError("No Browse service available")
     base_folders = upnp.find_directories(api_service)
-    recording = [folder for folder in base_folders if folder.title == 'Recordings']
+    recording = [folder for folder in base_folders if folder.title == "Recordings"]
     if len(recording) == 0:
         return []
     recordings = upnp.find_directories(api_service, recording[0].id)
@@ -237,27 +208,48 @@ def get_fetch_recordings(location, options):
 
 
 def has_include_folder(recording, options):
-    return not (options.folder and
-                not next((include_folder for include_folder in options.folder
-                          if recording.title.lower().find(include_folder.strip().lower()) != -1), False))
+    return not (
+        options.folder
+        and not next(
+            (
+                include_folder
+                for include_folder in options.folder
+                if recording.title.lower().find(include_folder.strip().lower()) != -1
+            ),
+            False,
+        )
+    )
 
 
 def has_exclude_folder(recording, options):
-    return (options.exclude and
-            next((exclude_folder for exclude_folder in options.exclude
-                  if recording.title.lower().find(exclude_folder.strip().lower()) != -1), False))
+    return options.exclude and next(
+        (
+            exclude_folder
+            for exclude_folder in options.exclude
+            if recording.title.lower().find(exclude_folder.strip().lower()) != -1
+        ),
+        False,
+    )
 
 
 def has_title_match(item, options):
-    return not (options.title and
-                not next((include_title for include_title in options.title
-                          if item.title.lower().find(include_title.strip().lower()) != -1), False))
+    return not (
+        options.title
+        and not next(
+            (
+                include_title
+                for include_title in options.title
+                if item.title.lower().find(include_title.strip().lower()) != -1
+            ),
+            False,
+        )
+    )
 
 
 def is_recording(item):
-    with requests.get(item.url, stream=True) as r:
+    with requests.get(item.url, stream=True, timeout=DOWNLOAD_TIMEOUT) as r:
         r.raise_for_status()
-        total_length = int(r.headers.get('content-length'))
+        total_length = int(r.headers.get("content-length", "0"))
         return total_length == MAX_OCTET
 
 
@@ -265,41 +257,52 @@ def filter_recording_items(options, recordings):
     """
     Process the returned FetchTV recordings and filter the results as per the provided options.
     """
+    history = (
+        SavedFiles.load(options.save or options.history_dir) if options.new else None
+    )
     results = []
     for recording in recordings:
-        result = {'title': recording.title, 'id': recording.id, 'items': []}
+        result = {"title": recording.title, "id": recording.id, "items": []}
         # Skip not matching folders
-        if not has_include_folder(recording, options) or has_exclude_folder(recording, options):
+        if not has_include_folder(recording, options) or has_exclude_folder(
+            recording, options
+        ):
             continue
 
         # Process recorded items
-        if not options.shows:  # Include items
+        if not options.shows or history:  # Include items
             for item in recording.items:
                 # Skip not matching titles
-                if not has_title_match(item, options):
+                if (history and history.contains(item)) or not has_title_match(
+                    item, options
+                ):
                     continue
 
                 # Only include recording item if requested
                 if not options.is_recording or is_recording(item):
-                    result['items'].append(item)
+                    result["items"].append(item)
 
+        if (options.is_recording or history) and not result["items"]:
+            continue
+        if options.shows:
+            result["items"] = []
         results.append(result)
-        if options.is_recording:
-            # Only return folders with a recording item
-            results = [result for result in results if len(result['items']) > 0]
     return results
 
 
 def discover_fetch(ip=False, port=False):
-    print_heading('Starting Discovery')
-    found = False
+    print_heading("Starting Discovery")
     try:
-        location_urls = upnp.discover_pnp_locations() if not ip else ['http://%s:%i/MediaServer.xml' % (ip, port)]
+        location_urls = (
+            upnp.discover_pnp_locations()
+            if not ip
+            else ["http://%s:%i/MediaServer.xml" % (ip, port)]
+        )
         for location in location_urls:
             try:
                 locations = upnp.parse_locations([location])
-                if locations[0].manufacturerURL == 'http://www.fetch.com/':
-                    print_heading('Discovery successful', locations[0].url)
+                if locations[0].manufacturerURL == "http://www.fetch.com/":
+                    print_heading("Discovery successful", locations[0].url)
                     return locations[0]
             except upnp.UpnpError:
                 # Bad location
@@ -307,177 +310,142 @@ def discover_fetch(ip=False, port=False):
     except upnp.UpnpError as err:
         print_error(err)
 
-    print_heading('Discovery failed', 'ERROR: Unable to locate Fetch UPNP service')
+    print_heading("Discovery failed", "ERROR: Unable to locate Fetch UPNP service")
     return None
 
 
-def show_help():
-    print('''
-      Usage:
-        fetchtv_upnp.py <command> <options>
-        
-        e.g.
-        --> Display Fetch Server details
-        fetchtv_upnp.py --info
-        
-        --> List all available recorded shows (doesn't include episodes)
-        fetchtv_upnp.py --recordings --ip=192.168.1.10 --port=49152 --shows
-
-        --> List all available recorded items (all shows and episodes)
-        fetchtv_upnp.py --recordings --ip=192.168.1.10 --port=49152 --recordings
-
-        --> Save any new recordings to C:\\Temp
-        fetchtv_upnp.py --recordings --ip=192.168.1.10 --port=49152 --save="C:\\\\temp"
-
-        --> Save any new recordings to C:\\Temp apart from 2 Broke Girls
-        fetchtv_upnp.py --recordings --ip=192.168.1.10 --port=49152 --save="C:\\\\temp" --exclude="2 Broke Girls"
-
-        --> Save any new episodes for the show 2 Broke Girls to C:\\Temp
-        fetchtv_upnp.py --recordings --ip=192.168.1.10 --port=49152 --folder="2 Broke Girls" --save="C:\\\\temp"
-        
-        --> Save episode containing 'S4 E12' for the show 2 Broke Girls to C:\\Temp
-        fetchtv_upnp.py --recordings --ip=192.168.1.10 --port=49152 --overwrite --folder="2 Broke Girls" --title="S4 E12" --save="C:\\\\temp"
-
-        --> Save episode containing 'S4 E12' or 'S4 E13' for the show 2 Broke Girls to C:\\Temp
-        fetchtv_upnp.py --recordings --ip=192.168.1.10 --port=49152 --overwrite --folder="2 Broke Girls" --title="S4 E12, S4 E13" --save="C:\\\\temp"
-
-        Commands:
-        --help        --> Display this help
-        --info        --> Attempts auto-discovery and returns the Fetch Servers details
-        --recordings  --> List or save recordings
-        --shows       --> List the names of shows with available recordings
-        --isrecording --> List any items that are currently recording. If no filtering is specified this will scan all
-                          items on the Fetch server so it can take some time
-
-        Options:
-        --ip=<ip_address>             --> Specify the IP Address of the Fetch Server, if auto-discovery fails
-        --port=<port>                 --> Specify the port of the Fetch Server, if auto-discovery fails, normally 49152
-        --overwrite                   --> Will save and overwrite any existing files
-        --save=<path>                 --> Save recordings to the specified path
-        --folder="<text>[,<text>]"    --> Only return recordings where the folder contains the specified text
-        --exclude="<text>[,<text>]"   --> Don't download folders containing the specified text
-        --title="<text>[,<text>]"     --> Only return recordings where the item contains the specified text
-        --json                        --> Output show/recording/save results in JSON
-    ''')
+def save_recordings(recordings, options):
+    root = Path(options.save)
+    root.mkdir(parents=True, exist_ok=True)
+    with FileLock(root / (SAVE_FILE + ".lock"), timeout=0):
+        return save_locked(recordings, root, options.overwrite)
 
 
-def save_recordings(recordings, options: Options):
-    """
-    Save all recordings for the specified folder (if not already saved)
-    """
-    some_to_record = False
-    path = options.save
-    saved_files = SavedFiles.load(path)
-    json_result = []
+def save_locked(recordings, root, overwrite):
+    history = SavedFiles.load(root)
+    results = []
+    targets = set()
     for show in recordings:
-        for item in show['items']:
-            if options.overwrite or not saved_files.contains(item):
-                some_to_record = True
-                directory = path + os.path.sep + create_valid_filename(show['title'])
-                if not os.path.exists(directory):
-                    os.makedirs(directory)
-                file_path = directory + os.path.sep + create_valid_filename(item.title) + '.mpeg'
-
-                result = {'item': create_item(item), 'recorded': False}
-                json_result.append(result)
-                # Check if already writing
-                lock_file = file_path + CONST_LOCK
-                if os.path.exists(lock_file):
-                    msg = 'Already writing (lock file exists) skipping: [%s]' % item.title
-                    print_item(msg)
-                    result['warning'] = msg
-                    continue
-
-                if download_file(item, file_path, result):
-                    result['recorded'] = True
-                    saved_files.add_file(item)
-    if not some_to_record:
-        print('\t -- There is nothing new to record')
-    return json_result
+        for item in show["items"]:
+            if not overwrite and history.contains(item):
+                continue
+            result = {"item": create_item(item), "recorded": False}
+            results.append(result)
+            directory = root / create_valid_filename(show["title"])
+            if directory.is_symlink():
+                raise ValueError("Recording directory cannot be a symbolic link")
+            directory.mkdir(exist_ok=True)
+            title = (
+                create_valid_filename(item.title).encode()[:245].decode(errors="ignore")
+            )
+            target = directory / (title + ".mpeg")
+            if target in targets or (target.exists() and not overwrite):
+                result["error"] = f"File already exists: {target}"
+                print_error(result["error"])
+                continue
+            targets.add(target)
+            # The directory-wide file lock excludes other writers, even after a crash.
+            Path(str(target) + ".part").unlink(missing_ok=True)
+            if download_file(item, str(target), result):
+                history.add_file(item)
+                result["recorded"] = True
+    if not results:
+        print_item("There is nothing new to record")
+    return results
 
 
 def print_item(param, level=1):
-    space = '\t' * level
-    print(f'{space} -- {param}')
+    stream = sys.stderr if Options.INSTANCE and Options.INSTANCE.json else sys.stdout
+    print("  " * level + str(param), file=stream)
 
 
 def print_warning(param, level=2):
-    space = '\t' * level
-    print(f'{space} -- [!] {param}')
+    print_item(f"Warning: {param}", level)
 
 
 def print_error(param, level=2):
-    space = '\t' * level
-    print(f'{space} -- [!] {param}')
+    print("  " * level + f"Error: {param}", file=sys.stderr)
 
 
 def create_item(item):
-    item_type = 'episode' if re.match('^S\\d+ E\\d+', item.title) else 'movie'
+    item_type = "episode" if re.match(r"^S\\d+ E\\d+", item.title) else "movie"
     return {
-        'id': item.id,
-        'title': item.title,
-        'type': item_type,
-        'duration': item.duration,
-        'size': item.size,
-        'description': item.description
+        "id": item.id,
+        "title": item.title,
+        "type": item_type,
+        "duration": item.duration,
+        "size": item.size,
+        "description": item.description,
     }
 
 
 def print_recordings(recordings):
     if Options.INSTANCE and not Options.INSTANCE.json:
-        print_heading('List Recordings')
+        print_heading("List Recordings")
         if not recordings:
-            print_warning('No recordings found!', level=1)
+            print_warning("No recordings found!", level=1)
         for recording in recordings:
-            print_item(recording['title'])
-            for item in recording['items']:
-                print_item(f'{item.title} ({item.url})', level=2)
+            print_item(recording["title"])
+            for item in recording["items"]:
+                print_item(f"{item.title} ({item.url})", level=2)
     else:
         output = []
         for recording in recordings:
             items = []
-            output.append({'id': recording['id'], 'title': recording['title'], 'items': items})
-            for item in recording['items']:
+            output.append(
+                {"id": recording["id"], "title": recording["title"], "items": items}
+            )
+            for item in recording["items"]:
                 items.append(create_item(item))
         output = json.dumps(output, indent=2, sort_keys=False)
         print(output)
         return output
 
 
-def print_heading(param, value=''):
+def print_heading(param, value=""):
     if Options.INSTANCE and Options.INSTANCE.json:
         return
-    print(f'[+] {param}: {value}')
+    print(f"[+] {param}: {value}")
 
 
-def main(argv):
-    options = Options(argv)
+def main(argv=None):
+    options = Options(sys.argv[1:] if argv is None else argv)
     if options.help:
-        show_help()
-        return
-
-    print_heading('Started', datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
-    print_heading('Discover Fetch UPnP location')
-    fetch_server = discover_fetch(ip=options.ip, port=int(options.port) if options.port else FETCHTV_PORT)
-
-    if not fetch_server:
-        return
-
-    if options.info:
-        pprint(vars(fetch_server))
-
-    if options.recordings or options.shows or options.is_recording:
-        recordings = get_fetch_recordings(fetch_server, options)
-        if not options.save:
-            print_recordings(recordings)
+        options.parser.print_help()
+        return 0
+    if not (
+        options.info or options.recordings or options.shows or options.is_recording
+    ):
+        options.parser.error("Choose --info, --recordings, --shows or --isrecording")
+    try:
+        port = int(options.port or FETCHTV_PORT)
+        if not 1 <= port <= 65535:
+            raise ValueError("Invalid port")
+        server = discover_fetch(options.ip, port)
+        if not server:
+            raise upnp.UpnpError("Unable to locate Fetch UPnP service")
+        if options.info:
+            if options.json:
+                print(json.dumps(vars(server)))
+            else:
+                pprint(vars(server))
         else:
-            print_heading('Saving Recordings')
-            json_result = save_recordings(recordings, options)
-            if Options.INSTANCE and Options.INSTANCE.json:
-                output = json.dumps(json_result, indent=2, sort_keys=False)
-                print(output)
-    print_heading('Done', datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+            recordings = get_fetch_recordings(server, options)
+            if not options.save:
+                print_recordings(recordings)
+            else:
+                results = save_recordings(recordings, options)
+                if options.json:
+                    print(json.dumps(results, indent=2))
+                if any("error" in result for result in results):
+                    return 1
+        return 0
+    except (OSError, ValueError, ParseError, upnp.UpnpError) as exc:
+        print_error(exc)
+        if options.json:
+            print(json.dumps({"error": str(exc)}))
+        return 1
 
 
 if __name__ == "__main__":
-    main(sys.argv)
+    sys.exit(main())
