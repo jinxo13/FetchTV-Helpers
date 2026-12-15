@@ -5,7 +5,7 @@ import os
 import re
 import sys
 import tempfile
-import time
+from tqdm import tqdm
 from pathlib import Path
 from pprint import pprint
 from xml.etree.ElementTree import ParseError
@@ -14,6 +14,7 @@ import requests
 from filelock import FileLock
 
 import helpers.upnp as upnp
+from urllib3.exceptions import IncompleteRead
 
 SAVE_FILE = "fetchtv_save_list.json"
 FETCHTV_PORT = 49152
@@ -138,59 +139,58 @@ def create_valid_filename(filename):
 
 
 def download_file(item, filename, json_result):
-    """Publish only a complete response. Retry interrupted streams from byte zero."""
-    print_item(f"Writing: [{item.title}] to [{filename}]")
-    if os.path.exists(filename + CONST_LOCK):
-        json_result["warning"] = "Already writing (lock file exists)"
-        print_warning(json_result["warning"])
-        return False
-    partial = filename + ".part"
-    for attempt in range(3):
-        owned = False
-        try:
-            with requests.get(
-                item.url, stream=True, timeout=DOWNLOAD_TIMEOUT
-            ) as response:
-                response.raise_for_status()
-                expected = int(response.headers.get("content-length", "0"))
-                if expected == MAX_OCTET:
-                    json_result["warning"] = "Skipping current recording"
-                    print_warning(json_result["warning"])
-                    return False
-                if expected <= 0 or response.status_code != 200:
-                    raise ValueError("Missing length or partial response")
-                written = 0
-                with open(partial, "xb") as output:
-                    owned = True
-                    for chunk in response.iter_content(chunk_size=65536):
-                        written += output.write(chunk)
-                if written != expected:
-                    raise requests.exceptions.ChunkedEncodingError(
-                        f"Expected {expected} bytes, received {written}"
-                    )
-            os.replace(partial, filename)
-            return True
-        except FileExistsError:
-            json_result["warning"] = "Already writing (lock file exists)"
+    """
+    Download the url contents to a file
+    """
+    print_item('Writing: [%s] to [%s]' % (item.title, filename))
+    with requests.get(item.url, stream=True) as r:
+        r.raise_for_status()
+        total_length = int(r.headers.get('content-length'))
+        if total_length == MAX_OCTET:
+            msg = 'Skipping item it\'s currently recording'
+            print_warning(msg, level=2)
+            json_result['warning'] = msg
             return False
-        except (OSError, ValueError) as exc:
-            retryable = isinstance(
-                exc,
-                (
-                    requests.Timeout,
-                    requests.ConnectionError,
-                    requests.exceptions.ChunkedEncodingError,
-                ),
-            )
-            if not retryable or attempt == 2:
-                json_result["error"] = str(exc)
-                print_error(str(exc))
-                return False
-        finally:
-            if owned:
-                Path(partial).unlink(missing_ok=True)
-        time.sleep(2**attempt)
 
+        try:
+            bytes_written = 0
+            with open(filename + CONST_LOCK, 'xb') as f:
+                with tqdm(total=total_length, unit="B", unit_scale=True) as bar:
+                    for chunk in r.iter_content(chunk_size=8192):
+                        if chunk: # filter out keep-alive new chunks
+                            f.write(chunk)
+                            bytes_written += len(chunk)
+                            bar.update(len(chunk))
+
+        except FileExistsError:
+            msg = 'Already writing (lock file exists) skipping'
+            print_warning(msg, level=2)
+            json_result['warning'] = msg
+            return False
+
+        except IOError as err:
+            handled_error = False
+            try:
+                if isinstance(err.args[0].args[1], IncompleteRead):
+                    # Check if incomplete read is likely due to a bad content-length in the media stream
+                    content_length = int(r.headers.get('content-length'))
+                    actual_length = int(r.raw.tell())
+                    if content_length != actual_length:
+                        msg = f'Handling known issue where content header size {total_length}, doesn\'t match actual size {actual_length}, continuing...'
+                        json_result['warning'] = msg
+                        handled_error = True
+            except (IndexError, AttributeError):
+                # Some other error occurred
+                pass
+
+            if not handled_error:
+                msg = f'Error writing file: {err}'
+                print_error(msg, level=2)
+                json_result['error'] = msg
+                return False
+
+        os.rename(filename + CONST_LOCK, filename)
+        return True
 
 def get_fetch_recordings(location, options):
     """
