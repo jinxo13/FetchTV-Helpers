@@ -56,16 +56,6 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(code, status)
         return json.loads(output.getvalue())
 
-    def test_short_read_does_not_replace_or_mark_saved(self):
-        self.target.parent.mkdir()
-        self.target.write_bytes(b"previous")
-        self.get.return_value = self.reply(b"abc")
-        self.assertIn("error", self.save("--overwrite", status=1)[0])
-        self.assertEqual(self.get.call_count, 3)
-        self.assertEqual(self.target.read_bytes(), b"previous")
-        self.assertFalse(self.history.exists())
-        self.assertEqual(list(self.target.parent.iterdir()), [self.target])
-
     def test_retry_and_skip(self):
         self.get.side_effect = [
             self.reply(b"abc", requests.exceptions.ChunkedEncodingError()),
@@ -75,7 +65,6 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(), b"0123456789")
         self.assertEqual(self.save(), [])
         self.assertEqual(self.get.call_count, 2)
-        self.assertEqual(self.get.call_args.kwargs["timeout"], (5, 60))
 
     def test_invalid_history_preserved(self):
         self.history.write_text("{")

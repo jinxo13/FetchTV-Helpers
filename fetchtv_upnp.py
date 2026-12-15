@@ -5,6 +5,8 @@ import os
 import re
 import sys
 import tempfile
+import time
+
 from tqdm import tqdm
 from pathlib import Path
 from pprint import pprint
@@ -142,25 +144,33 @@ def download_file(item, filename, json_result):
     """
     Download the url contents to a file
     """
+    partial = filename + CONST_LOCK
     print_item('Writing: [%s] to [%s]' % (item.title, filename))
-    with requests.get(item.url, stream=True) as r:
-        r.raise_for_status()
-        total_length = int(r.headers.get('content-length'))
-        if total_length == MAX_OCTET:
-            msg = 'Skipping item it\'s currently recording'
-            print_warning(msg, level=2)
-            json_result['warning'] = msg
-            return False
+    if os.path.exists(partial):
+        json_result["warning"] = "Already writing (lock file exists)"
+        print_warning(json_result["warning"])
+        return False
 
+    for attempt in range(3):
         try:
-            bytes_written = 0
-            with open(filename + CONST_LOCK, 'xb') as f:
-                with tqdm(total=total_length, unit="B", unit_scale=True) as bar:
-                    for chunk in r.iter_content(chunk_size=8192):
-                        if chunk: # filter out keep-alive new chunks
-                            f.write(chunk)
-                            bytes_written += len(chunk)
-                            bar.update(len(chunk))
+            with requests.get(item.url, stream=True) as r:
+                r.raise_for_status()
+                total_length = int(r.headers.get('content-length'))
+                if total_length == MAX_OCTET:
+                    msg = 'Skipping item it\'s currently recording'
+                    print_warning(msg, level=2)
+                    json_result['warning'] = msg
+                    return False
+
+                bytes_written = 0
+                with open(partial, 'xb') as f:
+                    with tqdm(total=total_length, unit="B", unit_scale=True) as bar:
+                        for chunk in r.iter_content(chunk_size=8192):
+                            if chunk: # filter out keep-alive new chunks
+                                f.write(chunk)
+                                bytes_written += len(chunk)
+                                bar.update(len(chunk))
+            return True
 
         except FileExistsError:
             msg = 'Already writing (lock file exists) skipping'
@@ -168,8 +178,7 @@ def download_file(item, filename, json_result):
             json_result['warning'] = msg
             return False
 
-        except IOError as err:
-            handled_error = False
+        except (OSError, ValueError) as err:
             try:
                 if isinstance(err.args[0].args[1], IncompleteRead):
                     # Check if incomplete read is likely due to a bad content-length in the media stream
@@ -178,19 +187,41 @@ def download_file(item, filename, json_result):
                     if content_length != actual_length:
                         msg = f'Handling known issue where content header size {total_length}, doesn\'t match actual size {actual_length}, continuing...'
                         json_result['warning'] = msg
-                        handled_error = True
+                        return True
             except (IndexError, AttributeError):
                 # Some other error occurred
                 pass
 
-            if not handled_error:
+            retryable = isinstance(
+                err,
+                (
+                    requests.Timeout,
+                    requests.ConnectionError,
+                    requests.exceptions.ChunkedEncodingError,
+                ),
+            )
+            if not retryable or attempt == 2:
                 msg = f'Error writing file: {err}'
                 print_error(msg, level=2)
-                json_result['error'] = msg
+                json_result["error"] = msg
                 return False
 
-        os.rename(filename + CONST_LOCK, filename)
-        return True
+        except Exception as err:
+            msg = f'Error writing file: {err}'
+            print_error(msg, level=2)
+            json_result['error'] = msg
+            return False
+
+        finally:
+            # Free up the lock file, even if the file is partial leave what was written
+            if os.path.exists(partial):
+                os.replace(partial, filename)
+            time.sleep(2**attempt)
+
+    msg = f'Failed to write file after 3 attempts'
+    print_error(msg, level=2)
+    json_result['error'] = msg
+    return False
 
 def get_fetch_recordings(location, options):
     """
