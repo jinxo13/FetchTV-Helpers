@@ -14,7 +14,7 @@ python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install .
 fetchtv-upnp --info
-fetchtv-upnp --recordings --shows
+fetchtv-upnp --recordings --json
 ```
 
 On Windows, create the environment with `py -m venv .venv` and activate it in

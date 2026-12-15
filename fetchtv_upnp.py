@@ -370,10 +370,13 @@ def save_locked(recordings, root, overwrite):
                 create_valid_filename(item.title).encode()[:245].decode(errors="ignore")
             )
             target = directory / (title + ".mpeg")
-            if target in targets or (target.exists() and not overwrite):
-                result["error"] = f"File already exists: {target}"
-                print_error(result["error"])
+            if target in targets:
                 continue
+
+            if target.exists() and not overwrite:
+                result["warning"] = f"File exists, but is not in the saved history, it will be overritten: {target}"
+                print_warning(result["warning"])
+
             targets.add(target)
             # The directory-wide file lock excludes other writers, even after a crash.
             Path(str(target) + ".part").unlink(missing_ok=True)

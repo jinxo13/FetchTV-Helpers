@@ -109,9 +109,9 @@ class DownloadTests(unittest.TestCase):
     def test_existing_file_without_history(self):
         self.target.parent.mkdir()
         self.target.write_bytes(b"original")
-        self.assertIn("error", self.save(status=1)[0])
-        self.assertEqual(self.target.read_bytes(), b"original")
-        self.get.assert_not_called()
+        self.assertIn("warning", self.save()[0])
+        self.assertNotEqual(self.target.read_bytes(), b"original")
+        self.get.assert_called()
 
     def test_active_recording(self):
         self.get.return_value = self.reply(length=cli.MAX_OCTET)
