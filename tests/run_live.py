@@ -26,15 +26,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-OFFLINE = [
-    "tests.test_fetchtv_unit",
-    "tests.test_downloads",
-    "tests.test_upnp_helpers",
-    "tests.test_cli_edge_cases",
-    "tests.test_fake_box_e2e",
-]
 LIVE = ["tests.test_fetchtv_live"]
 LEGACY_LIVE = ["tests.test_fetchtv_integration"]
+# Every other test module is offline. They are discovered rather than listed, so a new test
+# file can never be silently left out of this runner.
+OFFLINE = sorted(
+    f"tests.{p.stem}"
+    for p in (ROOT / "tests").glob("test_*.py")
+    if f"tests.{p.stem}" not in LIVE + LEGACY_LIVE
+)
 
 
 class Tee:

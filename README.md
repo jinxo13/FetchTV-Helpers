@@ -70,22 +70,35 @@ fetchtv-upnp --recordings --exclude "News,Sport" --save ./recordings
 - `--new` use to list unsaved recordings, doesn't do anything when saving files.
 - `--history-dir` specifies the folder to save/retrieve the saved recordings history from.
 - `--save` saves the selected recordings to the specified folder, skipping already downloaded items.
-- `--overwrite` if used any existing recordings will be replaced
+  An existing file that is not in the saved history is also skipped, with a warning, unless it is a
+  partial file (see [Downloads and upgrades](#downloads-and-upgrades)).
+- `--overwrite` if used any existing recordings, including partial ones, will be replaced
 - `--json` writes JSON output to standard output for valid commands.
-Diagnostics go to standard error. Exit codes are 0 for success, 1 for a failed operation and 2 for invalid arguments.
+Diagnostics go to standard error. Exit codes are 0 for success, 1 for a failed operation, 2 for invalid
+arguments and 130 when interrupted (Ctrl+C, Ctrl+Break or SIGTERM).
 
 ## Downloads and upgrades
 The saved history is kept in the file `fetchtv_save_list.json` in the download directory.
 Back it up before upgrading. The first successful save will convert the previous history file
 to plain JSON. Older clients cannot read the new format.
 
-Only one save can run per destination. Downloads use a temporary `.lock`
-file. Interrupted streams and connection failures get up to three attempts.
+Only one save can run per destination.
 
-A recording still in progress is skipped until a later run.
+Each download is written to `<name>.mpeg.lock` and renamed to `<name>.mpeg` when the attempt ends.
+A marker file, `<name>.mpeg.err`, is created before the first byte is written and removed only when the
+download has completed. A `.mpeg` file with an `.err` file beside it is therefore **partial**, whatever the
+cause, and the next `--save` run replaces it. A `.mpeg` file without one is complete. If it is missing from
+the history (for example the history file was deleted) it is skipped with a warning; use `--overwrite`
+to replace it. Partial files written by versions before the `.err` marker existed cannot be told apart from
+complete ones, so use `--overwrite` for any you suspect.
 
-If there is an unrecoverable failure writing the file a partial file may result. 
-If an older version left a `.mpeg.lock` file, these should be renamed or removed.
+Timeouts and dropped connections get up to three attempts. Ctrl+C, Ctrl+Break (Windows) and SIGTERM stop
+the download cleanly: the partial file and its `.err` marker are kept, the exit code is 130, and the item
+is finished by the next run. A recording still in progress is skipped until a later run.
+
+If the process is killed outright (`taskkill /F`, `kill -9`, power loss) a `.mpeg.lock` file is left behind
+and later runs report `Already writing (lock file exists)` for that item. Delete the `.mpeg.lock` file and run
+again. The same applies to a `.mpeg.lock` file left by an older version.
 
 ## Docker Compose
 Compose uses an explicit IP because multicast discovery
@@ -98,32 +111,150 @@ FETCHTV_PORT=49152
 RECORDINGS_DIR=./recordings
 FETCH_UID=1000
 FETCH_GID=1000
+FETCH_INTERVAL_MINUTES=60
 ```
 Set the UID and GID to the output of `id -u` and `id -g` for the account that
 owns the directory. For Plex, set `RECORDINGS_DIR` to the host's media folder.
+`FETCH_INTERVAL_MINUTES` is how often the container looks for new recordings. It
+is optional and defaults to 60.
 
 ```sh
 mkdir -p recordings
-docker compose build
-docker compose run --rm fetch
+docker compose up -d --build
+docker compose logs -f fetch
 ```
 
-To download new recordings hourly, add a line like this to your crontab.
-Replace the checkout path and ensure the account can run Docker.
+The `fetch` service keeps running, and starts again after a reboot, until you run
+`docker compose stop`. It looks for new recordings as soon as it starts and then
+every `FETCH_INTERVAL_MINUTES` minutes. Set `FETCH_RUN_ON_START=false` to wait one
+interval first. To change the interval, edit `.env` and run `docker compose up -d`.
+
+- The interval is measured from the start of one run to the start of the next. Runs
+  never overlap: if a run takes longer than the interval, the next one starts when it ends.
+- A run that fails, for example because the box is switched off, is logged and tried
+  again at the next interval. Invalid arguments stop the service instead, because
+  retrying cannot fix them.
+- `docker compose stop` stops cleanly. A download in progress keeps its partial file and
+  `.err` marker and is finished by the next run.
+- `docker compose ps` shows the service as unhealthy if the last run failed or no run has
+  finished for longer than the interval.
+
+For a single run, for example to test your settings, use the `fetch-once` service:
+
+```sh
+docker compose run --rm fetch-once
+```
+
+To use the host's cron instead of the container's schedule, leave `fetch` stopped and add a
+line like this to your crontab. Replace the checkout path and ensure the account can run Docker.
 
 ```cron
-15 * * * * cd /path/to/FetchTV-Helpers && docker compose run --rm -T fetch >> "$HOME/fetchtv-download.log" 2>&1
+15 * * * * cd /path/to/FetchTV-Helpers && docker compose run --rm -T fetch-once >> "$HOME/fetchtv-download.log" 2>&1
 ```
+
+Outside Docker, `fetchtv_scheduler.py` does the same job: it runs `fetchtv_upnp.py` with the
+arguments you give it, for example
+`python fetchtv_scheduler.py --interval-minutes 30 --recordings --ip 192.168.1.10 --save ./recordings`.
 
 ## Tests
 
-Run `python -m unittest discover` for offline tests. The live suite requires
-a reachable box with recorded shows and can download media to temporary storage.
-It runs only when explicitly enabled.
+### Offline tests
+
+These need no Fetch box and are what CI runs (Linux, Python 3.12 to 3.15).
 
 ```sh
-FETCHTV_LIVE_TESTS=1
-FETCHTV_IP=192.168.1.10
-FETCHTV_PORT=49152
-python -m unittest tests.test_fetchtv_integration
+python -m unittest discover
 ```
+
+They take a few seconds. As well as unit tests with mocked responses, they start a fake Fetch box on
+127.0.0.1 and run the real command line against it over HTTP, including downloads, dropped connections and
+signals sent to a running process.
+
+| File | Covers |
+| --- | --- |
+| `test_fetchtv_unit.py` | discovery, browsing, filtering and downloads using recorded XML (`tests/responses/`) |
+| `test_upnp_helpers.py` | UPnP parsing, SSDP discovery, SOAP browsing and paging |
+| `test_cli_edge_cases.py` | arguments, history file, filters, file names |
+| `test_downloads.py` | saving, retries, history and existing files, with mocked HTTP |
+| `test_partial_download.py` | the `.lock` / `.err` files and the Content-Length quirk |
+| `test_interrupts.py` | Ctrl+C, SIGTERM and Ctrl+Break during a download, and recovery on the next run |
+| `test_fake_box_e2e.py` | the command line end to end against the fake box |
+| `test_scheduler.py` | the Docker scheduler: intervals, failures, stopping, health check, and the Docker and compose files |
+| `test_packaging.py` | the program runs without the `tests` folder, as in the Docker image |
+| `test_fetchtv_live.py`, `test_fetchtv_integration.py` | live tests, skipped unless enabled (see below) |
+| `fake_fetch_server.py` | the fake box itself (not a test) |
+
+A test marked `@unittest.expectedFailure` documents a known bug and is reported as an "expected failure".
+When the bug is fixed it is reported as an "unexpected success": remove the marker then.
+The Ctrl+Break test runs on Windows only, and the Ctrl+C and SIGTERM tests do not run there. CI uses Linux, so
+run the suite on Windows as well to exercise Ctrl+Break.
+
+Coverage needs `python -m pip install coverage`:
+
+```sh
+coverage run --omit "*/venv/*,*/tests/*" -m unittest discover
+coverage report -m
+```
+
+`run_coverage.bat` does the same and also writes XML and HTML reports.
+
+### Trying the program without a box
+
+The fake box serves a small library from `tests/fake_fetch_server.py`. Start it in one terminal
+
+```sh
+python tests/fake_fetch_server.py --port 49199
+```
+
+and use it from another
+
+```sh
+fetchtv-upnp --recordings --ip 127.0.0.1 --port 49199
+fetchtv-upnp --recordings --ip 127.0.0.1 --port 49199 --save ./fake-recordings
+```
+
+### Live tests
+
+The live tests need a reachable box with recordings. They use real assertions, so a failing command fails the
+test. Nothing on the box is changed: the default run only browses the library and reads the first few KB of a
+few streams. Run everything, offline tests first, with
+
+```sh
+python tests/run_live.py --ip 192.168.1.10
+```
+
+This checks that the box is reachable, runs the offline tests, the live tests and the original integration
+tests, prints a summary and writes the full log to `fetchtv_test_report.txt`. Exit codes are 0 for success, 1 for
+test failures and 3 when the box cannot be reached.
+
+| Option | Effect |
+| --- | --- |
+| `--port N` | box port (default 49152) |
+| `--download` | also download one small completed recording to a temporary folder and check its size against the box's Content-Length, that it is a valid MPEG transport stream, the history, and that a second run downloads nothing |
+| `--max-mb N` | largest recording `--download` may pick (default 300) |
+| `--no-discovery` | skip the multicast auto-discovery tests of the new live suite, for example on a VPN or an isolated Wi-Fi network. The original integration tests also use multicast, so add `--skip-legacy` too |
+| `--skip-legacy` | skip `tests.test_fetchtv_integration`, the original live tests (downloads are mocked and most results are not asserted) |
+| `--offline-only`, `--skip-offline` | run only the offline tests, or only the live ones |
+| `--report FILE`, `-q` | log file name, shorter output |
+
+To run a live module directly, set the variables for the command, on one line in a POSIX shell
+
+```sh
+FETCHTV_LIVE_TESTS=1 FETCHTV_IP=192.168.1.10 python -m unittest tests.test_fetchtv_live -v
+```
+
+or in PowerShell
+
+```powershell
+$env:FETCHTV_LIVE_TESTS = "1"; $env:FETCHTV_IP = "192.168.1.10"
+py -m unittest tests.test_fetchtv_live -v
+```
+
+| Variable | Meaning |
+| --- | --- |
+| `FETCHTV_LIVE_TESTS=1` | enables the live tests (required) |
+| `FETCHTV_IP` | address of the box (required) |
+| `FETCHTV_PORT` | port, default 49152 |
+| `FETCHTV_LIVE_DISCOVERY=1` | also test multicast auto-discovery |
+| `FETCHTV_LIVE_DOWNLOAD=1` | also download one recording, as `--download` |
+| `FETCHTV_LIVE_MAX_MB` | size limit for that download, default 300 |

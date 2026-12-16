@@ -3,4 +3,5 @@
 !helpers/
 !helpers/*.py
 !fetchtv_upnp.py
+!fetchtv_scheduler.py
 **/__pycache__/
