@@ -13,6 +13,7 @@ Run standalone to point the CLI at it:
 import argparse
 import re
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from xml.sax.saxutils import escape
@@ -39,7 +40,7 @@ class FakeItem:
         self.id = str(item_id)
         self.title = title
         self.size = packets * TS_PACKET
-        self.behaviour = behaviour  # ok | recording | truncate | flaky_once | nolength
+        self.behaviour = behaviour  # ok | recording | truncate | flaky_once | nolength | slow | short_header
         self.duration = duration
         self.hits = 0
 
@@ -200,14 +201,29 @@ class FakeFetchServer:
             handler.send_header("Content-Length", str(MAX_OCTET))
             handler.end_headers()
             return  # no body; the client should not read it
-        if item.behaviour != "nolength":
+        if item.behaviour == "short_header":  # advertises 100 bytes more than it sends (a Fetch quirk)
+            handler.send_header("Content-Length", str(len(body) + 100))
+        elif item.behaviour != "nolength":
             handler.send_header("Content-Length", str(len(body)))
         handler.end_headers()
+        if item.behaviour == "short_header":
+            handler.wfile.write(body)
+            handler.close_connection = True
+            return
         if item.behaviour == "truncate" or (item.behaviour == "flaky_once" and item.hits == 1):
             handler.wfile.write(body[: len(body) // 2])
             handler.wfile.flush()
             handler.close_connection = True
             return  # drop the connection mid-stream
+        if item.behaviour == "slow":  # trickle the body so a test can interrupt mid-download
+            try:
+                for i in range(0, len(body), 8192):
+                    handler.wfile.write(body[i : i + 8192])
+                    handler.wfile.flush()
+                    time.sleep(0.05)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # the client was interrupted - that is the point of this mode
+            return
         handler.wfile.write(body)
 
 

@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 import re
+import signal
 import sys
 import tempfile
 import time
@@ -143,22 +144,35 @@ def create_valid_filename(filename):
     return result.encode()[:MAX_FILENAME].decode(errors="ignore")
 
 
+def _complete_download(partial, filename, error_filename):
+    """Publish a finished download: move the data into place, then drop the .err marker."""
+    os.replace(partial, filename)
+    if os.path.exists(error_filename):
+        os.remove(error_filename)
+
+
 def download_file(item, filename, json_result):
     """
-    Download the url contents to a file
+    Download the url contents to a file.
+
+    Files used next to `filename`:
+      <name>.lock  the data of an in-progress attempt; renamed to <name> when the attempt ends.
+      <name>.err   created BEFORE the first byte is written and removed only once the download
+                   has completed. While it exists <name> is a partial file, whatever the cause:
+                   an error, Ctrl+C / Ctrl+Break, or the process being killed.
     """
     partial = filename + CONST_LOCK
+    error_filename = filename + CONST_ERR
     print_item('Writing: [%s] to [%s]' % (item.title, filename))
     if os.path.exists(partial):
         json_result["warning"] = "Already writing (lock file exists)"
         print_warning(json_result["warning"])
         return False
 
-    bytes_written = 0
-    error_writing = False
-    error_filename = filename + CONST_ERR
-
     for attempt in range(3):
+        bytes_written = 0
+        owns_partial = False  # only clean up a lock file that this call created
+        marker_created = False
         try:
             with requests.get(item.url, stream=True, timeout=DOWNLOAD_TIMEOUT) as r:
                 r.raise_for_status()
@@ -170,6 +184,9 @@ def download_file(item, filename, json_result):
                     return False
 
                 with open(partial, 'xb') as f:
+                    owns_partial = True
+                    marker_created = not os.path.exists(error_filename)
+                    open(error_filename, "a").close()  # from here on the file is incomplete
                     with tqdm(total=total_length, unit="B", unit_scale=True) as bar:
                         for chunk in r.iter_content(chunk_size=8192):
                             if chunk: # filter out keep-alive new chunks
@@ -177,9 +194,8 @@ def download_file(item, filename, json_result):
                                 bytes_written += len(chunk)
                                 bar.update(len(chunk))
 
-            # Remove any previous error file
-            if os.path.exists(error_filename):
-                os.remove(error_filename)
+            _complete_download(partial, filename, error_filename)
+            owns_partial = False
             return True
 
         except FileExistsError:
@@ -197,6 +213,9 @@ def download_file(item, filename, json_result):
                     if content_length - actual_length < 4*1024:
                         msg = f'Handling known issue where content header size {total_length}, doesn\'t match actual size {actual_length}, continuing...'
                         json_result['warning'] = msg
+                        if owns_partial and os.path.exists(partial):
+                            _complete_download(partial, filename, error_filename)
+                            owns_partial = False
                         return True
             except (IndexError, AttributeError):
                 # Some other error occurred
@@ -214,7 +233,6 @@ def download_file(item, filename, json_result):
                 msg = f'Error writing file: {err}'
                 print_error(msg, level=2)
                 json_result["error"] = msg
-                error_writing = True
                 return False
             else:
                 time.sleep(2 ** attempt)
@@ -223,25 +241,24 @@ def download_file(item, filename, json_result):
             msg = f'Error writing file: {err}'
             print_error(msg, level=2)
             json_result['error'] = msg
-            error_writing = True
             return False
 
         finally:
-            if os.path.exists(partial):
+            # Runs for errors, Ctrl+C and Ctrl+Break (see install_interrupt_handlers) alike.
+            # Keep whatever was written; the .err marker created above says it is incomplete.
+            if owns_partial and os.path.exists(partial):
                 if bytes_written == 0:
-                    # remove any 0 byte file
-                    os.remove(partial)
-                elif error_writing:
-                    # write an err file to capture the partial write
-                    open(filename + CONST_ERR, "a").close()
-            # Free up the lock file, even if the file is partial leave what was written
-            if os.path.exists(partial):
-                os.replace(partial, filename)
+                    os.remove(partial)  # an empty file is not worth keeping
+                    if marker_created and os.path.exists(error_filename):
+                        os.remove(error_filename)
+                else:
+                    os.replace(partial, filename)
 
     msg = f'Failed to write file after 3 attempts'
     print_error(msg, level=2)
     json_result['error'] = msg
     return False
+
 
 def get_fetch_recordings(location, options):
     """
@@ -481,7 +498,26 @@ def print_heading(param, value=""):
     print(f"[+] {param}: {value}")
 
 
+def install_interrupt_handlers():
+    """Make Ctrl+Break (Windows) and SIGTERM (docker stop, kill) behave like Ctrl+C.
+
+    Python only turns Ctrl+C into KeyboardInterrupt. Ctrl+Break (SIGBREAK) and SIGTERM
+    otherwise end the process immediately, without running any finally/cleanup code, which
+    would leave a half-written download and a stale .lock file behind.
+    """
+    for name in ("SIGBREAK", "SIGTERM"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            signal.signal(sig, signal.default_int_handler)
+        except (ValueError, OSError):  # not the main thread, or unsupported here
+            pass
+
+
 def main(argv=None):
+    if argv is None:  # a real command line run, not a test or an embedding program
+        install_interrupt_handlers()
     options = Options(sys.argv[1:] if argv is None else argv)
     if options.help:
         options.parser.print_help()
@@ -513,6 +549,11 @@ def main(argv=None):
                 if any("error" in result for result in results):
                     return 1
         return 0
+    except KeyboardInterrupt:
+        print_error("Interrupted")
+        if options.json:
+            print(json.dumps({"error": "interrupted"}))
+        return 130
     except (OSError, ValueError, ParseError, upnp.UpnpError) as exc:
         print_error(exc)
         if options.json:

@@ -1,5 +1,6 @@
 """Offline tests for helpers/upnp.py: parsing, SSDP discovery and SOAP browsing."""
 
+import re
 import socket
 import unittest
 import xml.etree.ElementTree as ET
@@ -214,6 +215,114 @@ class TestBrowse(unittest.TestCase):
         folder = f'<DIDL-Lite {DIDL}><container id="5" parentID="1"><upnp:class>object.item.other</upnp:class><dc:title>X</dc:title></container></DIDL-Lite>'
         with patch("requests.post", return_value=soap(folder)):
             self.assertEqual(upnp.find_directories(self.SERVICE), [])
+
+
+class TestBrowsePaging(unittest.TestCase):
+    """browse_children() must follow StartingIndex/NumberReturned across pages."""
+
+    SVC = "urn:schemas-upnp-org:service:ContentDirectory:1"
+
+    @staticmethod
+    def nodes(n):
+        return [
+            f'<item id="{i}" parentID="1"><upnp:class>object.item.videoItem</upnp:class>'
+            f'<dc:title>T{i}</dc:title><res size="1">http://h/{i}</res></item>'
+            for i in range(n)
+        ]
+
+    def device(self, count, cap=None, total="exact", counters=True):
+        """A fake POST handler over `count` items. cap = most items it returns per reply;
+        total = 'exact' | 'unknown' (TotalMatches 0)."""
+        from xml.sax.saxutils import escape
+
+        all_nodes, calls = self.nodes(count), []
+
+        def post(url, data, headers, timeout):
+            start = int(re.search(r"<StartingIndex>(\d+)", data).group(1))
+            asked = int(re.search(r"<RequestedCount>(\d+)", data).group(1))
+            calls.append((start, asked))
+            limit = min(x for x in (asked or None, cap) if x) if (asked or cap) else None
+            page = all_nodes[start:][:limit]
+            extra = ""
+            if counters:
+                extra = f"<NumberReturned>{len(page)}</NumberReturned><TotalMatches>{count if total == 'exact' else 0}</TotalMatches>"
+            didl = f"<DIDL-Lite {DIDL}>{''.join(page)}</DIDL-Lite>"
+            resp = Mock(status_code=200)
+            resp.text = f"<e><body><Result>{escape(didl)}</Result>{extra}</body></e>"
+            return resp
+
+        return post, calls
+
+    def browse(self, post, **kw):
+        with patch("requests.post", post):
+            return [n.get("id") for n in upnp.browse_children("http://h/ctl", self.SVC, "1", **kw)]
+
+    def test_single_page(self):
+        post, calls = self.device(3)
+        self.assertEqual(self.browse(post, page_size=10), ["0", "1", "2"])
+        self.assertEqual(calls, [(0, 10)])
+
+    def test_multiple_pages_in_order_without_duplicates(self):
+        post, calls = self.device(7)
+        self.assertEqual(self.browse(post, page_size=3), [str(i) for i in range(7)])
+        self.assertEqual(calls, [(0, 3), (3, 3), (6, 3)])
+
+    def test_exact_multiple_of_page_size_needs_no_extra_request(self):
+        post, calls = self.device(6)
+        self.assertEqual(len(self.browse(post, page_size=3)), 6)
+        self.assertEqual(len(calls), 2)
+
+    def test_device_that_caps_replies_below_requested_count(self):
+        post, calls = self.device(5, cap=2)
+        self.assertEqual(self.browse(post, page_size=100), [str(i) for i in range(5)])
+        self.assertEqual([c[0] for c in calls], [0, 2, 4])  # advances by NumberReturned, not by page_size
+
+    def test_unknown_total_stops_on_a_short_page(self):
+        post, calls = self.device(5, total="unknown")
+        self.assertEqual(len(self.browse(post, page_size=3)), 5)
+        self.assertEqual(calls, [(0, 3), (3, 3)])
+
+    def test_unknown_total_with_exact_multiple_needs_one_empty_page(self):
+        post, calls = self.device(6, total="unknown")
+        self.assertEqual(len(self.browse(post, page_size=3)), 6)
+        self.assertEqual(len(calls), 3)
+
+    def test_missing_counters_fall_back_to_counting_nodes(self):
+        post, _ = self.device(5, counters=False)
+        self.assertEqual(len(self.browse(post, page_size=3)), 5)
+
+    def test_empty_folder(self):
+        post, calls = self.device(0)
+        self.assertEqual(self.browse(post), [])
+        self.assertEqual(len(calls), 1)
+
+    def test_empty_page_ends_listing_even_if_total_is_larger(self):
+        post, calls = self.device(0)
+
+        def lying(url, data, headers, timeout):
+            resp = post(url, data, headers, timeout)
+            resp.text = resp.text.replace("<TotalMatches>0<", "<TotalMatches>50<")
+            return resp
+
+        self.assertEqual(self.browse(lying), [])
+        self.assertEqual(len(calls), 1)
+
+    def test_runaway_device_is_stopped(self):
+        post, _ = self.device(10_000, cap=1)
+        with patch.object(upnp, "MAX_BROWSE_PAGES", 5), self.assertRaises(upnp.UpnpError):
+            self.browse(post, page_size=1)
+
+    def test_request_asks_for_a_bounded_page(self):
+        post, calls = self.device(1)
+        self.browse(post)
+        self.assertEqual(calls[0], (0, upnp.BROWSE_PAGE_SIZE))
+        self.assertGreater(upnp.BROWSE_PAGE_SIZE, 0)  # 0 would mean "all", defeating paging
+
+    def test_find_items_and_find_directories_use_all_pages(self):
+        post, _ = self.device(5, cap=2)
+        with patch("requests.post", post):
+            items = upnp.find_items("http://h/ctl", self.SVC, "1")
+        self.assertEqual([i.id for i in items], [str(i) for i in range(5)])
 
 
 if __name__ == "__main__":

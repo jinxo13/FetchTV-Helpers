@@ -136,8 +136,10 @@ class TestLiveReadOnly(LiveBase):
         self.assertIn("Recordings", titles)
         self.assertEqual(returned, total)
 
-    def test_browse_replies_are_complete_not_paged(self):
-        # NumberReturned must equal TotalMatches and childCount, otherwise the tool lists too little.
+    def test_tool_lists_everything_the_box_reports(self):
+        # Invariant: the number of shows/items the tool lists equals TotalMatches and childCount.
+        # A box that pages its replies (NumberReturned < TotalMatches) is fine as long as the
+        # tool follows the pages; that is reported as INFO.
         didl, returned, total = self.browse_raw("0")
         recordings_id = next(
             c.get("id") for c in didl.findall(f"{DIDL_NS}container")
@@ -146,17 +148,21 @@ class TestLiveReadOnly(LiveBase):
         shows, returned, total = self.browse_raw(recordings_id)
         problems = []
         if returned != total:
-            problems.append(f"Recordings folder: NumberReturned={returned} TotalMatches={total}")
+            info(f"box pages its replies: Recordings folder returned {returned} of {total} in one reply")
+        if len(self.shows) != total:
+            problems.append(f"Recordings folder: box reports {total} shows, tool listed {len(self.shows)}")
         tool_counts = {s["title"]: len(s["items"]) for s in self.shows}
+        paged = 0
         for container in shows.findall(f"{DIDL_NS}container"):
             title = container.findtext("{http://purl.org/dc/elements/1.1/}title")
             _, n_ret, n_tot = self.browse_raw(container.get("id"))
+            paged += n_ret != n_tot
             child_count = int(container.get("childCount", n_tot))
-            if not (n_ret == n_tot == child_count == tool_counts.get(title)):
-                problems.append(
-                    f"{title!r}: returned={n_ret} total={n_tot} childCount={child_count} tool_listed={tool_counts.get(title)}"
-                )
-        self.assertEqual(problems, [], "Library listing is incomplete or inconsistent")
+            if not (n_tot == child_count == tool_counts.get(title)):
+                problems.append(f"{title!r}: total={n_tot} childCount={child_count} tool_listed={tool_counts.get(title)}")
+        if paged:
+            info(f"{paged} show folders were paged by the box in a single reply")
+        self.assertEqual(problems, [], "Tool listing differs from what the box reports")
 
     def test_items_are_well_formed(self):
         problems, seen = [], {}

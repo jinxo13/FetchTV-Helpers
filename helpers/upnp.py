@@ -6,8 +6,6 @@ from urllib.parse import urlparse
 
 import requests
 
-from tests.fake_fetch_server import MAX_OCTET
-
 DISCOVERY_TIMEOUT = 3
 REQUEST_TIMEOUT = 5
 NO_NUMBER_DEFAULT = ""
