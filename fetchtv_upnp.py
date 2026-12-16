@@ -26,8 +26,10 @@ CONST_ERR = ".err"
 CONST_MPEG = ".mpeg"
 MAX_FILENAME = 255
 MAX_OCTET = 4398046510080
-DOWNLOAD_TIMEOUT = (10, 60) # (connect_timeout, read_timeout) in seconds
-                            # Time to connect to server, time to read next byte
+DOWNLOAD_TIMEOUT = (10, 60)  # (connect, read) in seconds: time to connect, time to wait for the next bytes
+MAX_ATTEMPTS = 3  # tries per download for transient network errors
+CHUNK_SIZE = 8192
+LENGTH_QUIRK_TOLERANCE = 4 * 1024  # a stream this many bytes (or fewer) short of Content-Length counts as complete
 
 
 class SavedFiles:
@@ -144,120 +146,152 @@ def create_valid_filename(filename):
     return result.encode()[:MAX_FILENAME].decode(errors="ignore")
 
 
-def _complete_download(partial, filename, error_filename):
-    """Publish a finished download: move the data into place, then drop the .err marker."""
-    os.replace(partial, filename)
-    if os.path.exists(error_filename):
-        os.remove(error_filename)
+class PartialDownload:
+    """The files behind one download attempt, all beside the final file `filename`:
+
+        <name>.lock  receives the data while the attempt runs
+        <name>.err   marker created before the first byte and removed only by complete().
+                     While it exists, <name> is incomplete - whatever the cause (an error,
+                     Ctrl+C / Ctrl+Break, or the process being killed).
+
+    Use as a context manager. If the block ends without complete() - for any reason,
+    including KeyboardInterrupt - whatever was received is kept as <name> and the marker stays.
+    FileExistsError from `with` means another writer holds the lock; nothing is touched.
+    """
+
+    def __init__(self, filename):
+        self.filename = filename
+        self.lock = filename + CONST_LOCK
+        self.marker = filename + CONST_ERR
+        self.bytes_written = 0
+        self._file = None
+        self._marker_is_ours = False
+        self._completed = False
+
+    def __enter__(self):
+        self._file = open(self.lock, "xb")
+        self._marker_is_ours = not os.path.exists(self.marker)
+        open(self.marker, "a").close()  # from here on the file counts as incomplete
+        return self
+
+    def write(self, chunk):
+        self._file.write(chunk)
+        self.bytes_written += len(chunk)
+
+    def complete(self):
+        """The download finished: publish the data, then drop the marker (in that order)."""
+        self._file.close()
+        os.replace(self.lock, self.filename)
+        if os.path.exists(self.marker):
+            os.remove(self.marker)
+        self._completed = True
+
+    def __exit__(self, *exc_info):
+        if self._completed:
+            return False
+        self._file.close()
+        if self.bytes_written == 0:
+            os.remove(self.lock)  # nothing received: no partial file worth keeping
+            if self._marker_is_ours:
+                os.remove(self.marker)
+        else:
+            os.replace(self.lock, self.filename)  # keep what we have; the marker flags it
+        return False  # never swallow the exception
+
+
+def _warn(json_result, msg):
+    json_result["warning"] = msg
+    print_warning(msg)
+
+
+def _fail(json_result, err):
+    msg = f"Error writing file: {err}"
+    print_error(msg, level=2)
+    json_result["error"] = msg
+    return False
+
+
+def _is_retryable(err):
+    return isinstance(
+        err,
+        (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError),
+    )
+
+
+def _received_before_length_quirk(err, response):
+    """Bytes received if `err` is the known Fetch quirk, otherwise None.
+
+    The box sometimes advertises a Content-Length slightly larger than the stream it sends,
+    which surfaces as an IncompleteRead. That is not a failure when only a few KB are missing.
+    """
+    try:
+        if not isinstance(err.args[0].args[1], IncompleteRead):
+            return None
+    except (IndexError, AttributeError):
+        return None  # some other error
+    received = int(response.raw.tell())
+    missing = int(response.headers.get("content-length")) - received
+    return received if missing < LENGTH_QUIRK_TOLERANCE else None
+
+
+def _copy_stream(response, out, total_length):
+    with tqdm(total=total_length, unit="B", unit_scale=True) as bar:
+        for chunk in response.iter_content(chunk_size=CHUNK_SIZE):
+            if chunk:  # filter out keep-alive new chunks
+                out.write(chunk)
+                bar.update(len(chunk))
+
+
+def _download_once(item, filename, json_result):
+    """Make one attempt. Returns True when the file is complete and False when the item was
+    deliberately skipped (a warning is recorded). Any failure is raised; PartialDownload has
+    then already kept the data received so far."""
+    with requests.get(item.url, stream=True, timeout=DOWNLOAD_TIMEOUT) as response:
+        response.raise_for_status()
+        total_length = int(response.headers.get("content-length"))
+        if total_length == MAX_OCTET:
+            _warn(json_result, "Skipping item it's currently recording")
+            return False
+
+        with PartialDownload(filename) as out:
+            try:
+                _copy_stream(response, out, total_length)
+            except (OSError, ValueError) as err:
+                received = _received_before_length_quirk(err, response)
+                if received is None:
+                    raise
+                _warn(
+                    json_result,
+                    f"Handling known issue where content header size {total_length}, "
+                    f"doesn't match actual size {received}, continuing...",
+                )
+            out.complete()
+    return True
 
 
 def download_file(item, filename, json_result):
-    """
-    Download the url contents to a file.
+    """Download item.url to `filename`, retrying transient network errors.
 
-    Files used next to `filename`:
-      <name>.lock  the data of an in-progress attempt; renamed to <name> when the attempt ends.
-      <name>.err   created BEFORE the first byte is written and removed only once the download
-                   has completed. While it exists <name> is a partial file, whatever the cause:
-                   an error, Ctrl+C / Ctrl+Break, or the process being killed.
+    Returns True if the file was written completely. On False, json_result holds a
+    "warning" (skipped on purpose) or an "error". See PartialDownload for the marker files
+    left behind by an interrupted or failed download.
     """
-    partial = filename + CONST_LOCK
-    error_filename = filename + CONST_ERR
-    print_item('Writing: [%s] to [%s]' % (item.title, filename))
-    if os.path.exists(partial):
-        json_result["warning"] = "Already writing (lock file exists)"
-        print_warning(json_result["warning"])
+    print_item("Writing: [%s] to [%s]" % (item.title, filename))
+    if os.path.exists(filename + CONST_LOCK):
+        _warn(json_result, "Already writing (lock file exists)")
         return False
 
-    for attempt in range(3):
-        bytes_written = 0
-        owns_partial = False  # only clean up a lock file that this call created
-        marker_created = False
+    for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
-            with requests.get(item.url, stream=True, timeout=DOWNLOAD_TIMEOUT) as r:
-                r.raise_for_status()
-                total_length = int(r.headers.get('content-length'))
-                if total_length == MAX_OCTET:
-                    msg = 'Skipping item it\'s currently recording'
-                    print_warning(msg, level=2)
-                    json_result['warning'] = msg
-                    return False
-
-                with open(partial, 'xb') as f:
-                    owns_partial = True
-                    marker_created = not os.path.exists(error_filename)
-                    open(error_filename, "a").close()  # from here on the file is incomplete
-                    with tqdm(total=total_length, unit="B", unit_scale=True) as bar:
-                        for chunk in r.iter_content(chunk_size=8192):
-                            if chunk: # filter out keep-alive new chunks
-                                f.write(chunk)
-                                bytes_written += len(chunk)
-                                bar.update(len(chunk))
-
-            _complete_download(partial, filename, error_filename)
-            owns_partial = False
-            return True
-
+            return _download_once(item, filename, json_result)
         except FileExistsError:
-            msg = 'Already writing (lock file exists) skipping'
-            print_warning(msg, level=2)
-            json_result['warning'] = msg
+            _warn(json_result, "Already writing (lock file exists) skipping")
             return False
-
-        except (OSError, ValueError) as err:
-            try:
-                if isinstance(err.args[0].args[1], IncompleteRead):
-                    # Check if incomplete read is likely due to a bad content-length in the media stream
-                    content_length = int(r.headers.get('content-length'))
-                    actual_length = int(r.raw.tell())
-                    if content_length - actual_length < 4*1024:
-                        msg = f'Handling known issue where content header size {total_length}, doesn\'t match actual size {actual_length}, continuing...'
-                        json_result['warning'] = msg
-                        if owns_partial and os.path.exists(partial):
-                            _complete_download(partial, filename, error_filename)
-                            owns_partial = False
-                        return True
-            except (IndexError, AttributeError):
-                # Some other error occurred
-                pass
-
-            retryable = isinstance(
-                err,
-                (
-                    requests.Timeout,
-                    requests.ConnectionError,
-                    requests.exceptions.ChunkedEncodingError,
-                ),
-            )
-            if not retryable or attempt == 2:
-                msg = f'Error writing file: {err}'
-                print_error(msg, level=2)
-                json_result["error"] = msg
-                return False
-            else:
-                time.sleep(2 ** attempt)
-
         except Exception as err:
-            msg = f'Error writing file: {err}'
-            print_error(msg, level=2)
-            json_result['error'] = msg
-            return False
-
-        finally:
-            # Runs for errors, Ctrl+C and Ctrl+Break (see install_interrupt_handlers) alike.
-            # Keep whatever was written; the .err marker created above says it is incomplete.
-            if owns_partial and os.path.exists(partial):
-                if bytes_written == 0:
-                    os.remove(partial)  # an empty file is not worth keeping
-                    if marker_created and os.path.exists(error_filename):
-                        os.remove(error_filename)
-                else:
-                    os.replace(partial, filename)
-
-    msg = f'Failed to write file after 3 attempts'
-    print_error(msg, level=2)
-    json_result['error'] = msg
-    return False
+            if attempt < MAX_ATTEMPTS and _is_retryable(err):
+                time.sleep(2 ** (attempt - 1))  # 1s, then 2s
+                continue
+            return _fail(json_result, err)
 
 
 def get_fetch_recordings(location, options):
@@ -418,7 +452,7 @@ def save_locked(recordings, root, overwrite):
             )
             target = directory / (title + CONST_MPEG)
             if target in targets:
-                msg = f"Warning: The same filename will already be saved, skipping this recording: {target}"
+                msg = f"The same filename will already be saved, skipping this recording: {target}"
                 result["warning"] = msg
                 print_warning(msg)
                 continue
@@ -426,11 +460,11 @@ def save_locked(recordings, root, overwrite):
             partial_file = directory / (title + CONST_MPEG + CONST_ERR)
             if target.exists() and not overwrite:
                 if partial_file.exists():
-                    msg = f"Warning: Partial file exists, it will be overwritten: {target}"
+                    msg = f"Partial file exists, it will be overwritten: {target}"
                     result["warning"] = msg
                     print_warning(msg)
                 else:
-                    msg = f"Warning: File already exists, skipping: {target}"
+                    msg = f"File already exists, skipping: {target}"
                     result["warning"] = msg
                     print_warning(msg)
                     continue
