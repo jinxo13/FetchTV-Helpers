@@ -137,3 +137,4 @@ dmypy.json
 
 /recordings/
 /fetchtv_save_list.json*
+/fetchtv_test_report.txt

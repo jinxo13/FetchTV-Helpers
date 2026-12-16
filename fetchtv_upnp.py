@@ -21,9 +21,12 @@ from urllib3.exceptions import IncompleteRead
 SAVE_FILE = "fetchtv_save_list.json"
 FETCHTV_PORT = 49152
 CONST_LOCK = ".lock"
+CONST_ERR = ".err"
+CONST_MPEG = ".mpeg"
 MAX_FILENAME = 255
 MAX_OCTET = 4398046510080
-DOWNLOAD_TIMEOUT = (5, 60)
+DOWNLOAD_TIMEOUT = (10, 60) # (connect_timeout, read_timeout) in seconds
+                            # Time to connect to server, time to read next byte
 
 
 class SavedFiles:
@@ -151,9 +154,13 @@ def download_file(item, filename, json_result):
         print_warning(json_result["warning"])
         return False
 
+    bytes_written = 0
+    error_writing = False
+    error_filename = filename + CONST_ERR
+
     for attempt in range(3):
         try:
-            with requests.get(item.url, stream=True) as r:
+            with requests.get(item.url, stream=True, timeout=DOWNLOAD_TIMEOUT) as r:
                 r.raise_for_status()
                 total_length = int(r.headers.get('content-length'))
                 if total_length == MAX_OCTET:
@@ -162,7 +169,6 @@ def download_file(item, filename, json_result):
                     json_result['warning'] = msg
                     return False
 
-                bytes_written = 0
                 with open(partial, 'xb') as f:
                     with tqdm(total=total_length, unit="B", unit_scale=True) as bar:
                         for chunk in r.iter_content(chunk_size=8192):
@@ -170,6 +176,10 @@ def download_file(item, filename, json_result):
                                 f.write(chunk)
                                 bytes_written += len(chunk)
                                 bar.update(len(chunk))
+
+            # Remove any previous error file
+            if os.path.exists(error_filename):
+                os.remove(error_filename)
             return True
 
         except FileExistsError:
@@ -184,7 +194,7 @@ def download_file(item, filename, json_result):
                     # Check if incomplete read is likely due to a bad content-length in the media stream
                     content_length = int(r.headers.get('content-length'))
                     actual_length = int(r.raw.tell())
-                    if content_length != actual_length:
+                    if content_length - actual_length < 4*1024:
                         msg = f'Handling known issue where content header size {total_length}, doesn\'t match actual size {actual_length}, continuing...'
                         json_result['warning'] = msg
                         return True
@@ -204,19 +214,29 @@ def download_file(item, filename, json_result):
                 msg = f'Error writing file: {err}'
                 print_error(msg, level=2)
                 json_result["error"] = msg
+                error_writing = True
                 return False
+            else:
+                time.sleep(2 ** attempt)
 
         except Exception as err:
             msg = f'Error writing file: {err}'
             print_error(msg, level=2)
             json_result['error'] = msg
+            error_writing = True
             return False
 
         finally:
+            if os.path.exists(partial):
+                if bytes_written == 0:
+                    # remove any 0 byte file
+                    os.remove(partial)
+                elif error_writing:
+                    # write an err file to capture the partial write
+                    open(filename + CONST_ERR, "a").close()
             # Free up the lock file, even if the file is partial leave what was written
             if os.path.exists(partial):
                 os.replace(partial, filename)
-            time.sleep(2**attempt)
 
     msg = f'Failed to write file after 3 attempts'
     print_error(msg, level=2)
@@ -348,7 +368,7 @@ def discover_fetch(ip=False, port=False):
 def save_recordings(recordings, options):
     root = Path(options.save)
     root.mkdir(parents=True, exist_ok=True)
-    with FileLock(root / (SAVE_FILE + ".lock"), timeout=0):
+    with FileLock(root / (SAVE_FILE + CONST_LOCK), timeout=0):
         return save_locked(recordings, root, options.overwrite)
 
 
@@ -362,24 +382,43 @@ def save_locked(recordings, root, overwrite):
                 continue
             result = {"item": create_item(item), "recorded": False}
             results.append(result)
-            directory = root / create_valid_filename(show["title"])
+            try:
+                show_filename = create_valid_filename(show["title"])
+            except ValueError:
+                result["warning"] = "Unable to save recording, determined show filename was invalid"
+                continue
+            directory = root / show_filename
             if directory.is_symlink():
                 raise ValueError("Recording directory cannot be a symbolic link")
             directory.mkdir(exist_ok=True)
+            try:
+                recording_filename = create_valid_filename(item.title)
+            except ValueError:
+                result["warning"] = "Unable to save recording, determined recording filename was invalid"
+                continue
             title = (
-                create_valid_filename(item.title).encode()[:245].decode(errors="ignore")
+                recording_filename.encode()[:245].decode(errors="ignore")
             )
-            target = directory / (title + ".mpeg")
+            target = directory / (title + CONST_MPEG)
             if target in targets:
+                msg = f"Warning: The same filename will already be saved, skipping this recording: {target}"
+                result["warning"] = msg
+                print_warning(msg)
                 continue
 
+            partial_file = directory / (title + CONST_MPEG + CONST_ERR)
             if target.exists() and not overwrite:
-                result["warning"] = f"File exists, but is not in the saved history, it will be overritten: {target}"
-                print_warning(result["warning"])
+                if partial_file.exists():
+                    msg = f"Warning: Partial file exists, it will be overwritten: {target}"
+                    result["warning"] = msg
+                    print_warning(msg)
+                else:
+                    msg = f"Warning: File already exists, skipping: {target}"
+                    result["warning"] = msg
+                    print_warning(msg)
+                    continue
 
             targets.add(target)
-            # The directory-wide file lock excludes other writers, even after a crash.
-            Path(str(target) + ".part").unlink(missing_ok=True)
             if download_file(item, str(target), result):
                 history.add_file(item)
                 result["recorded"] = True
@@ -402,7 +441,7 @@ def print_error(param, level=2):
 
 
 def create_item(item):
-    item_type = "episode" if re.match(r"^S\\d+ E\\d+", item.title) else "movie"
+    item_type = "episode" if re.match(r"^S\d+ E\d+", item.title) else "movie"
     return {
         "id": item.id,
         "title": item.title,

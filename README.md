@@ -66,7 +66,7 @@ fetchtv-upnp --recordings --exclude "News,Sport" --save ./recordings
 - `--shows` only lists series/shows names.
 - `--recordings` lists all series episodes and other recordings
 - `--folder`, `--exclude` and `--title` accept comma-separated, case-insensitive substrings, allowing filtering
-- `--isrecording` lists what is being recorded, other options are overridden except `--json`.
+- `--isrecording` lists what is being recorded, will be overridden if used with other options, except `.json`.
 - `--new` use to list unsaved recordings, doesn't do anything when saving files.
 - `--history-dir` specifies the folder to save/retrieve the saved recordings history from.
 - `--save` saves the selected recordings to the specified folder, skipping already downloaded items.

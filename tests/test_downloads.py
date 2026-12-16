@@ -110,8 +110,8 @@ class DownloadTests(unittest.TestCase):
         self.target.parent.mkdir()
         self.target.write_bytes(b"original")
         self.assertIn("warning", self.save()[0])
-        self.assertNotEqual(self.target.read_bytes(), b"original")
-        self.get.assert_called()
+        self.assertEqual(self.target.read_bytes(), b"original")
+        self.get.assert_not_called()
 
     def test_active_recording(self):
         self.get.return_value = self.reply(length=cli.MAX_OCTET)

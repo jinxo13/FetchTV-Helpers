@@ -6,10 +6,13 @@ from urllib.parse import urlparse
 
 import requests
 
+from tests.fake_fetch_server import MAX_OCTET
+
 DISCOVERY_TIMEOUT = 3
 REQUEST_TIMEOUT = 5
 NO_NUMBER_DEFAULT = ""
-
+BROWSE_PAGE_SIZE = 200   # items requested per Browse call
+MAX_BROWSE_PAGES = 1000  # safety stop against a device that never ends the listing
 
 class UpnpError(Exception):
     def __init__(self, msg):
@@ -36,7 +39,7 @@ class Location:
 
 class Folder:
     def __init__(self, xml):
-        self.title = xml.find("./{http://purl.org/dc/elements/1.1/}title").text
+        self.title = xml.find("./{http://purl.org/dc/elements/1.1/}title").text or ""
         self.id = get_xml_attr(xml, "id", NO_NUMBER_DEFAULT)
         self.parent_id = get_xml_attr(xml, "parentID", NO_NUMBER_DEFAULT)
         self.items = []
@@ -57,7 +60,7 @@ class Item:
         self.description = self.description.text if self.description is not None else ""
         res = xml.find("./{urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/}res")
         self.url = res.text
-        self.size = int(get_xml_attr(res, "size", NO_NUMBER_DEFAULT))
+        self.size = int(get_xml_attr(res, "size", "0"))
         self.duration = ts_to_seconds(get_xml_attr(res, "duration", "0"))
         self.parent_name = get_xml_attr(res, "parentTaskName")
 
@@ -203,17 +206,8 @@ def get_services(location):
     return result
 
 
-def find_directories(api_service, object_id="0"):
-    """
-    Send a 'Browse' request for the top level directory. We will print out the
-    top level containers that we observer. I've limited the count to 10.
-
-    @param p_url the url to send the SOAPAction to
-    @param p_service the service in charge of this control URI
-    """
-    p_url = api_service["cd_ctr"]
-    p_service = api_service["cd_service"]
-    result = []
+def _browse_page(p_url, p_service, object_id, start, count):
+    """Send one Browse request; return (child elements, NumberReturned, TotalMatches)."""
     payload = f'''
             <?xml version="1.0" encoding="utf-8" standalone="yes"?>
             <s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
@@ -222,40 +216,66 @@ def find_directories(api_service, object_id="0"):
             <ObjectID>{object_id}</ObjectID>
             <BrowseFlag>BrowseDirectChildren</BrowseFlag>
             <Filter>*</Filter>
-            <StartingIndex>0</StartingIndex>
+            <StartingIndex>{start}</StartingIndex>
+            <RequestedCount>{count}</RequestedCount>
             <SortCriteria></SortCriteria>
             </u:Browse>
             </s:Body>
             </s:Envelope>
             '''
-
     soap_action_header = {
         "Soapaction": f'"{p_service}#Browse"',
         "Content-type": 'text/xml;charset="utf-8"',
     }
-
-    resp = requests.post(
-        p_url, data=payload, headers=soap_action_header, timeout=(5, 30)
-    )
+    resp = requests.post(p_url, data=payload, headers=soap_action_header, timeout=(5, 30))
     if resp.status_code != 200:
         raise UpnpError(msg=f"Request failed with status: {resp.status_code}")
 
-    xml_root = ElementTree.fromstring(resp.text)
-    containers = xml_root.find(".//*Result").text
-    if not containers:
-        return result
+    envelope = ElementTree.fromstring(resp.text)
+    returned = _int_or_none(envelope.find(".//NumberReturned"))
+    total = _int_or_none(envelope.find(".//TotalMatches"))
+    didl = envelope.find(".//*Result").text
+    if not didl:
+        return [], returned, total
+    return list(ElementTree.fromstring(didl)), returned, total
 
-    xml_root = ElementTree.fromstring(containers)
-    containers = xml_root.findall(
-        "./{urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/}container"
-    )
-    for container in containers:
-        if (
-            container.find(
-                "./{urn:schemas-upnp-org:metadata-1-0/upnp/}class"
-            ).text.find("object.container")
-            > -1
-        ):
+
+def _int_or_none(element):
+    try:
+        return int(element.text)
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def browse_children(p_url, p_service, object_id, page_size=BROWSE_PAGE_SIZE):
+    """Return every direct child of a container, requesting further pages as needed."""
+    children = []
+    start = 0
+    for _ in range(MAX_BROWSE_PAGES):
+        page, returned, total = _browse_page(p_url, p_service, object_id, start, page_size)
+        if returned is None:            # device didn't report it: count what we got
+            returned = len(page)
+        children.extend(page)
+        start += returned               # advance by what was returned, not what was asked
+        if returned == 0:
+            break
+        if total:                       # known total (0 means "unknown" in UPnP)
+            if start >= total:
+                break
+        elif returned < page_size:      # unknown total: a short page is the last one
+            break
+    else:
+        raise UpnpError(msg=f"Browse of {object_id} did not finish after {MAX_BROWSE_PAGES} pages")
+    return children
+
+
+def find_directories(api_service, object_id="0"):
+    p_url, p_service = api_service["cd_ctr"], api_service["cd_service"]
+    result = []
+    for container in browse_children(p_url, p_service, object_id):
+        if container.tag != "{urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/}container":
+            continue
+        if container.find("./{urn:schemas-upnp-org:metadata-1-0/upnp/}class").text.find("object.container") > -1:
             folder = Folder(container)
             result.append(folder)
             folder.add_items(find_items(p_url, p_service, container.attrib["id"]))
@@ -263,40 +283,8 @@ def find_directories(api_service, object_id="0"):
 
 
 def find_items(p_url, p_service, object_id):
-    result = []
-    payload = f'''
-            <?xml version="1.0" encoding="utf-8" standalone="yes"?>
-            <s:Envelope s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/" xmlns:s="http://schemas.xmlsoap.org/soap/envelope/">
-            <s:Body>
-            <u:Browse xmlns:u="{p_service}">
-            <ObjectID>{object_id}</ObjectID>
-            <BrowseFlag>BrowseDirectChildren</BrowseFlag>
-            <Filter>*</Filter>
-            <StartingIndex>0</StartingIndex>
-            <SortCriteria></SortCriteria>
-            </u:Browse>
-            </s:Body>
-            </s:Envelope>
-            '''
-    soap_action_header = {
-        "Soapaction": f'"{p_service}#Browse"',
-        "Content-type": 'text/xml;charset="utf-8"',
-    }
-
-    resp = requests.post(
-        p_url, data=payload, headers=soap_action_header, timeout=(5, 30)
-    )
-    if resp.status_code != 200:
-        raise UpnpError(msg=f"Request failed with status: {resp.status_code}")
-
-    xml_root = ElementTree.fromstring(resp.text)
-    containers = xml_root.find(".//*Result").text
-    if not containers:
-        return result
-
-    xml_root = ElementTree.fromstring(containers)
-    items = xml_root.findall("./{urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/}item")
-    for item in items:
-        itm = Item(item)
-        result.append(itm)
-    return result
+    return [
+        Item(node)
+        for node in browse_children(p_url, p_service, object_id)
+        if node.tag == "{urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/}item"
+    ]
