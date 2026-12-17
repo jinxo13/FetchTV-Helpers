@@ -96,7 +96,7 @@ class TestBrowsing(BoxTestCase):
         self.assertIn("error", json.loads(out.getvalue()))
 
     def test_not_a_fetch_box_is_rejected(self):
-        with patch.object(cli.upnp, "parse_locations", return_value=[SimpleNamespace(manufacturerURL="http://other/", url="u")]):
+        with patch.object(cli.upnp, "parse_locations", return_value=[SimpleNamespace(manufacturer_url="http://other/", url="u")]):
             self.assertIsNone(cli.discover_fetch("127.0.0.1", self.box.port))
 
 

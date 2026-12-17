@@ -1,4 +1,3 @@
-import re
 import socket
 import time
 import xml.etree.ElementTree as ElementTree
@@ -24,15 +23,26 @@ class Location:
 
     def __init__(self, url, xml):
         self.url = url
-        self.deviceType = get_xml_text(xml, Location.BASE_PATH + "deviceType")
-        self.friendlyName = get_xml_text(xml, Location.BASE_PATH + "friendlyName")
+        self.device_type = get_xml_text(xml, Location.BASE_PATH + "deviceType")
+        self.friendly_name = get_xml_text(xml, Location.BASE_PATH + "friendlyName")
         self.manufacturer = get_xml_text(xml, Location.BASE_PATH + "manufacturer")
-        self.manufacturerURL = get_xml_text(xml, Location.BASE_PATH + "manufacturerURL")
-        self.modelDescription = get_xml_text(
-            xml, Location.BASE_PATH + "modelDescription"
-        )
-        self.modelName = get_xml_text(xml, Location.BASE_PATH + "modelName")
-        self.modelNumber = get_xml_text(xml, Location.BASE_PATH + "modelNumber")
+        self.manufacturer_url = get_xml_text(xml, Location.BASE_PATH + "manufacturerURL")
+        self.model_description = get_xml_text(xml, Location.BASE_PATH + "modelDescription")
+        self.model_name = get_xml_text(xml, Location.BASE_PATH + "modelName")
+        self.model_number = get_xml_text(xml, Location.BASE_PATH + "modelNumber")
+
+    def info(self):
+        """The device description under its UPnP element names (the --info output)"""
+        return {
+            "url": self.url,
+            "deviceType": self.device_type,
+            "friendlyName": self.friendly_name,
+            "manufacturer": self.manufacturer,
+            "manufacturerURL": self.manufacturer_url,
+            "modelDescription": self.model_description,
+            "modelName": self.model_name,
+            "modelNumber": self.model_number,
+        }
 
 
 class Folder:
@@ -43,7 +53,7 @@ class Folder:
         self.items = []
 
     def add_items(self, items):
-        self.items = [itm for itm in items]
+        self.items = list(items)
 
 
 class Item:
@@ -81,6 +91,15 @@ def get_xml_attr(xml, name, default=""):
     return xml.attrib[name] if name in xml.attrib.keys() else default
 
 
+def location_header(response):
+    """The Location header of an SSDP response, or None"""
+    for line in response.split("\r\n"):
+        name, separator, value = line.partition(":")
+        if separator and name.strip().lower() == "location" and value.strip():
+            return value.strip()
+    return None
+
+
 def discover_pnp_locations(timeout=None, bind=None):
     """
     Send a multicast message tell all the pnp services that we are looking
@@ -92,7 +111,6 @@ def discover_pnp_locations(timeout=None, bind=None):
     @return the set of advertised upnp locations
     """
     locations = set()
-    location_regex = re.compile("location:[ ]*(.+)\r\n", re.IGNORECASE)
     ssdp_discover = (
         "M-SEARCH * HTTP/1.1\r\n"
         + "HOST: 239.255.255.250:1900\r\n"
@@ -112,11 +130,9 @@ def discover_pnp_locations(timeout=None, bind=None):
         while (remaining := deadline - time.monotonic()) > 0:
             sock.settimeout(remaining)
             data = sock.recvfrom(1024)[0]  # buffer size is 1024 bytes
-            location_result = location_regex.search(
-                data.decode("ASCII", errors="replace")
-            )
-            if location_result and not (location_result.group(1) in locations):
-                locations.add(location_result.group(1))
+            location = location_header(data.decode("ASCII", errors="replace"))
+            if location:
+                locations.add(location)
         return locations
     except socket.timeout:
         return locations

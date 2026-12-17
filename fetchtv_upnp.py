@@ -28,6 +28,7 @@ CONST_ERR = ".err"
 CONST_MPEG = ".mpeg"
 MAX_FILENAME = 255
 MAX_OCTET = 4398046510080
+FETCH_MANUFACTURER_URL = "http://www.fetch.com/"  # how a Fetch box describes itself over UPnP
 # Defaults for the transfer options (see Transfer): each can be changed with a command line flag.
 DOWNLOAD_TIMEOUT = (10, 60)  # (connect, read) in seconds: time to connect, time to wait for the next bytes
 MAX_ATTEMPTS = 3  # tries per download for transient network errors
@@ -275,8 +276,9 @@ class PartialDownload:
         self._completed = True
 
     def __exit__(self, *exc_info):
+        """Keeps or removes the partial file. Returns None: the exception, if any, is never swallowed."""
         if self._completed:
-            return False
+            return
         self._file.close()
         if self.bytes_written == 0:
             os.remove(self.lock)  # nothing received: no partial file worth keeping
@@ -284,7 +286,6 @@ class PartialDownload:
                 os.remove(self.marker)
         else:
             os.replace(self.lock, self.filename)  # keep what we have; the marker flags it
-        return False  # never swallow the exception
 
 
 def _warn(json_result, msg):
@@ -481,32 +482,26 @@ def filter_recording_items(options, recordings):
     )
     results = []
     for recording in recordings:
-        result = {"title": recording.title, "id": recording.id, "items": []}
-        # Skip not matching folders
-        if not has_include_folder(recording, options) or has_exclude_folder(
-            recording, options
-        ):
+        if not has_include_folder(recording, options) or has_exclude_folder(recording, options):
             continue
-
-        # Process recorded items
-        if not options.shows or history:  # Include items
-            for item in recording.items:
-                # Skip not matching titles
-                if (history and history.contains(item)) or not has_title_match(
-                    item, options
-                ):
-                    continue
-
-                # Only include recording item if requested
-                if not options.is_recording or is_recording(item, Transfer.from_options(options)):
-                    result["items"].append(item)
-
-        if (options.is_recording or history) and not result["items"]:
+        items = _wanted_items(recording, options, history)
+        if (options.is_recording or history) and not items:
             continue
-        if options.shows:
-            result["items"] = []
-        results.append(result)
+        results.append({"title": recording.title, "id": recording.id, "items": [] if options.shows else items})
     return results
+
+
+def _wanted_items(recording, options, history):
+    """The folder's items that pass the title, history (--new) and --isrecording filters"""
+    if options.shows and not history:
+        return []
+    items = []
+    for item in recording.items:
+        if (history and history.contains(item)) or not has_title_match(item, options):
+            continue
+        if not options.is_recording or is_recording(item, Transfer.from_options(options)):
+            items.append(item)
+    return items
 
 
 def discover_fetch(ip=False, port=False, discovery_timeout=None, bind=None):
@@ -518,35 +513,45 @@ def discover_fetch(ip=False, port=False, discovery_timeout=None, bind=None):
     """
     direct = bool(ip)
     target = "%s:%i" % (ip, port)
-    if direct:
-        print_heading("Connecting directly (no discovery)", target)
-        location_urls = ["http://%s/MediaServer.xml" % target]
-    else:
-        print_heading("Discovering Fetch box (SSDP multicast)")
-        try:
-            location_urls = upnp.discover_pnp_locations(discovery_timeout, bind)
-        except upnp.UpnpError as err:
-            print_error(err)
-            location_urls = []
     reasons = []
-    for location in location_urls:
-        try:
-            locations = upnp.parse_locations([location])
-            if locations and locations[0].manufacturerURL == "http://www.fetch.com/":
-                print_heading(
-                    "Connected" if direct else "Discovery successful", locations[0].url
-                )
-                return locations[0]
-            if locations:
-                reasons.append(f"{location} is not a Fetch TV box")
-        except upnp.UpnpError as err:
-            reasons.append(str(err))  # a bad location; keep looking
+    server = _first_fetch_box(_location_urls(direct, target, discovery_timeout, bind), reasons)
+    if server:
+        print_heading("Connected" if direct else "Discovery successful", server.url)
+        return server
     if direct:
         for reason in reasons:
             print_error(reason)
         print_heading("Connection failed", f"Unable to connect to a Fetch box at {target}")
     else:
         print_heading("Discovery failed", "Unable to locate Fetch UPnP service")
+    return None
+
+
+def _location_urls(direct, target, discovery_timeout, bind):
+    """Where to look for the box's description: the given address, or what SSDP discovery finds"""
+    if direct:
+        print_heading("Connecting directly (no discovery)", target)
+        return ["http://%s/MediaServer.xml" % target]  # UPnP devices only serve plain HTTP
+    print_heading("Discovering Fetch box (SSDP multicast)")
+    try:
+        return upnp.discover_pnp_locations(discovery_timeout, bind)
+    except upnp.UpnpError as err:
+        print_error(err)
+        return []
+
+
+def _first_fetch_box(location_urls, reasons):
+    """The first location that is a Fetch box, or None; why each other one was not goes into reasons"""
+    for location in location_urls:
+        try:
+            locations = upnp.parse_locations([location])
+        except upnp.UpnpError as err:
+            reasons.append(str(err))  # a bad location; keep looking
+            continue
+        if locations and locations[0].manufacturer_url == FETCH_MANUFACTURER_URL:
+            return locations[0]
+        if locations:
+            reasons.append(f"{location} is not a Fetch TV box")
     return None
 
 
@@ -568,42 +573,9 @@ def save_locked(recordings, root, overwrite, transfer=None):
                 continue
             result = {"item": create_item(item), "recorded": False}
             results.append(result)
-            try:
-                show_filename = create_valid_filename(show["title"])
-            except ValueError:
-                result["warning"] = "Unable to save recording, determined show filename was invalid"
+            target = _target_for(show, item, root, overwrite, targets, result)
+            if target is None:
                 continue
-            directory = root / show_filename
-            if directory.is_symlink():
-                raise ValueError("Recording directory cannot be a symbolic link")
-            directory.mkdir(exist_ok=True)
-            try:
-                recording_filename = create_valid_filename(item.title)
-            except ValueError:
-                result["warning"] = "Unable to save recording, determined recording filename was invalid"
-                continue
-            title = (
-                recording_filename.encode()[:245].decode(errors="ignore")
-            )
-            target = directory / (title + CONST_MPEG)
-            if target in targets:
-                msg = f"The same filename will already be saved, skipping this recording: {target}"
-                result["warning"] = msg
-                print_warning(msg)
-                continue
-
-            partial_file = directory / (title + CONST_MPEG + CONST_ERR)
-            if target.exists() and not overwrite:
-                if partial_file.exists():
-                    msg = f"Partial file exists, it will be overwritten: {target}"
-                    result["warning"] = msg
-                    print_warning(msg)
-                else:
-                    msg = f"File already exists, skipping: {target}"
-                    result["warning"] = msg
-                    print_warning(msg)
-                    continue
-
             targets.add(target)
             if download_file(item, str(target), result, transfer):
                 history.add_file(item)
@@ -611,6 +583,35 @@ def save_locked(recordings, root, overwrite, transfer=None):
     if not results:
         print_item("There is nothing new to record")
     return results
+
+
+def _target_for(show, item, root, overwrite, targets, result):
+    """The file to save an item to, or None (with a warning in result) when it is not to be saved"""
+    try:
+        show_filename = create_valid_filename(show["title"])
+    except ValueError:
+        result["warning"] = "Unable to save recording, determined show filename was invalid"
+        return None
+    directory = root / show_filename
+    if directory.is_symlink():
+        raise ValueError("Recording directory cannot be a symbolic link")
+    directory.mkdir(exist_ok=True)
+    try:
+        recording_filename = create_valid_filename(item.title)
+    except ValueError:
+        result["warning"] = "Unable to save recording, determined recording filename was invalid"
+        return None
+    title = recording_filename.encode()[:245].decode(errors="ignore")
+    target = directory / (title + CONST_MPEG)
+    if target in targets:
+        _warn(result, f"The same filename will already be saved, skipping this recording: {target}")
+        return None
+    if target.exists() and not overwrite:
+        if not (directory / (title + CONST_MPEG + CONST_ERR)).exists():
+            _warn(result, f"File already exists, skipping: {target}")
+            return None
+        _warn(result, f"Partial file exists, it will be overwritten: {target}")
+    return target
 
 
 def _text_stream():
@@ -686,6 +687,34 @@ def install_interrupt_handlers():
             pass
 
 
+def _run(options):
+    """Carry out the chosen command; returns the exit status"""
+    port = int(options.port or FETCHTV_PORT)
+    if not 1 <= port <= 65535:
+        raise ValueError("Invalid port")
+    server = discover_fetch(options.ip, port, options.discovery_timeout, options.bind)
+    if not server:
+        raise upnp.UpnpError(
+            f"Unable to connect to a Fetch box at {options.ip}:{port}"
+            if options.ip
+            else "Unable to locate Fetch UPnP service"
+        )
+    if options.info:
+        if options.json:
+            print(json.dumps(server.info()))
+        else:
+            pprint(server.info())
+        return 0
+    recordings = get_fetch_recordings(server, options)
+    if not options.save:
+        print_recordings(recordings)
+        return 0
+    results = save_recordings(recordings, options)
+    if options.json:
+        print(json.dumps(results, indent=2))
+    return 1 if any("error" in result for result in results) else 0
+
+
 def main(argv=None):
     if argv is None:  # a real command line run, not a test or an embedding program
         install_interrupt_handlers()
@@ -698,32 +727,7 @@ def main(argv=None):
     ):
         options.parser.error("Choose --info, --recordings, --shows or --isrecording")
     try:
-        port = int(options.port or FETCHTV_PORT)
-        if not 1 <= port <= 65535:
-            raise ValueError("Invalid port")
-        server = discover_fetch(options.ip, port, options.discovery_timeout, options.bind)
-        if not server:
-            raise upnp.UpnpError(
-                f"Unable to connect to a Fetch box at {options.ip}:{port}"
-                if options.ip
-                else "Unable to locate Fetch UPnP service"
-            )
-        if options.info:
-            if options.json:
-                print(json.dumps(vars(server)))
-            else:
-                pprint(vars(server))
-        else:
-            recordings = get_fetch_recordings(server, options)
-            if not options.save:
-                print_recordings(recordings)
-            else:
-                results = save_recordings(recordings, options)
-                if options.json:
-                    print(json.dumps(results, indent=2))
-                if any("error" in result for result in results):
-                    return 1
-        return 0
+        return _run(options)
     except KeyboardInterrupt:
         print_error("Interrupted")
         if options.json:

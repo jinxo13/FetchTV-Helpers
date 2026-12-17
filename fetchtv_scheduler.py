@@ -101,7 +101,7 @@ class Scheduler:
         self._last_finished = time.time()
 
     # -- stopping ----------------------------------------------------------------------------
-    def request_stop(self, signum=None, frame=None):
+    def request_stop(self, *_signal_args):
         """Signal handler: stop after the current run, which is asked to stop right away."""
         if not self.stop.is_set():
             log("stop requested")

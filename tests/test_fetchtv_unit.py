@@ -130,10 +130,10 @@ class TestOptions(unittest.TestCase):
 
     def test_option_strip_quotes(self):
         options = fetchtv.Options([f'{CMD_INFO}="fred"'])
-        self.assertEqual(True, options.info)
+        self.assertTrue(options.info)
 
         options = fetchtv.Options([f'{CMD_INFO}=\'fred\''])
-        self.assertEqual(True, options.info)
+        self.assertTrue(options.info)
 
 @patch('requests.get', mock_get)
 @patch('requests.post', mock_post)
@@ -243,7 +243,7 @@ class TestDownloadFile(unittest.TestCase):
             with patch('requests.get', mock_get):
                 json_result = {}
                 self.assertFalse(fetchtv.download_file(mock_location, temp_file, json_result))
-                self.assertTrue(json_result['error'].find('An IO error') != -1)
+                self.assertIn('An IO error', json_result['error'])
 
 
 class TestUtils(unittest.TestCase):
