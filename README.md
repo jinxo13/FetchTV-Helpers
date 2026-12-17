@@ -16,6 +16,10 @@ python -m pip install .
 fetchtv-upnp --info
 fetchtv-upnp --recordings --json
 ```
+Alternatively
+```sh
+python fetchtv_upnp.py --recordings --json
+```
 
 On Windows, create the environment with `py -m venv .venv` and activate it in
 PowerShell with `.\.venv\Scripts\Activate.ps1`. You can also use
@@ -25,6 +29,7 @@ with the same arguments.
 Discovery needs multicast access to the box. If it fails, specify the box's
 LAN address with `--ip`. The default port is 49152. Use only trusted devices
 and networks.
+NOTE: Depending on your network configuration you may need to set a `--bind` value to your systems local IP Address for allow discovery to work. 
 
 ## Browse and download commands
 
@@ -33,6 +38,7 @@ Replace the example address and directory with your own.
 - **Provide information about the FetchTV system**
 ```sh
 fetchtv-upnp --info [--ip 192.168.1.10 --port 49152]
+fetchtv-upnp --info --bind 192.168.1.100
 ```
 - **List all recorded items, in JSON format**
 
@@ -75,25 +81,24 @@ fetchtv-upnp --recordings --exclude "News,Sport" --save ./recordings
 - `--overwrite` if used any existing recordings, including partial ones, will be replaced
 - `--json` writes JSON output to standard output for valid commands.
 Diagnostics go to standard error. Exit codes are 0 for success, 1 for a failed operation, 2 for invalid
-arguments and 130 when interrupted (Ctrl+C, Ctrl+Break or SIGTERM).
+arguments and 130 when interrupted
 
 ### Advanced options
 
 The defaults suit most boxes. Each option can also be set with an environment variable, which is the
 easy way to change them in Docker Compose (`environment:`); a flag on the command line wins.
 
-| Option | Environment variable | Default | Meaning |
-|---|---|---|---|
-| `--connect-timeout SECONDS` | `FETCHTV_CONNECT_TIMEOUT` | 10 | time to open a connection to the box |
-| `--read-timeout SECONDS` | `FETCHTV_READ_TIMEOUT` | 60 | how long a download may stall before it is retried |
-| `--max-attempts N` | `FETCHTV_MAX_ATTEMPTS` | 3 | tries per download; a retry starts the file again |
+| Option | Environment variable | Default | Meaning                                                             |
+|---|---|---|---------------------------------------------------------------------|
+| `--connect-timeout SECONDS` | `FETCHTV_CONNECT_TIMEOUT` | 10 | time to open a connection to the FetchTV box                        |
+| `--read-timeout SECONDS` | `FETCHTV_READ_TIMEOUT` | 60 | how long a download may stall before it is aborted                  |
+| `--max-attempts N` | `FETCHTV_MAX_ATTEMPTS` | 3 | tries per download; a retry starts the file again                   |
 | `--retry-wait SECONDS` | `FETCHTV_RETRY_WAIT` | 1 | wait before the first retry, doubling each time (1 s, 2 s, 4 s ...) |
-| `--discovery-timeout SECONDS` | `FETCHTV_DISCOVERY_TIMEOUT` | 3 | how long to listen for SSDP replies |
-| `--bind LOCAL_IP` | `FETCHTV_BIND` | system choice | local IPv4 address (network adapter) to send discovery from |
+| `--discovery-timeout SECONDS` | `FETCHTV_DISCOVERY_TIMEOUT` | 3 | how long to listen for discrovery (SSDP) replies                    |
+| `--bind LOCAL_IP` | `FETCHTV_BIND` | system choice | local IPv4 address (network adapter) to send discovery from         |
 
-`--discovery-timeout` and `--bind` only apply to multicast discovery: with `--ip` the box is contacted
-directly and nothing is discovered. The 1024-byte size rounding described below is a fixed behaviour of the
-box and is not configurable.
+`--discovery-timeout` and `--bind` only apply to multicast discovery. When `--ip` is used the FetchTV box is contacted
+directly on this IP Address.
 
 ## Downloads and upgrades
 The saved history is kept in the file `fetchtv_save_list.json` in the download directory.
@@ -102,26 +107,27 @@ to plain JSON. Older clients cannot read the new format.
 
 Only one save can run per destination.
 
-Each download is written to `<name>.mpeg.lock` and renamed to `<name>.mpeg` when the attempt ends.
-A marker file, `<name>.mpeg.err`, is created before the first byte is written and removed only when the
-download has completed. A `.mpeg` file with an `.err` file beside it is therefore **partial**, whatever the
-cause, and the next `--save` run replaces it. A `.mpeg` file without one is complete. If it is missing from
-the history (for example the history file was deleted) it is skipped with a warning; use `--overwrite`
-to replace it. Partial files written by versions before the `.err` marker existed cannot be told apart from
-complete ones, so use `--overwrite` for any you suspect.
+Each download is written to `<name>.mpeg.lock` and renamed to `<name>.mpeg` when the download completes successfully.
+A marker file, `<name>.mpeg.err`, is created and removed only when the download has completed successfully.
+A `.mpeg` file with an `.err` file beside it is therefore **partial** and the next `--save` run will try and replace it.
+If a download is missing from the history (for example the history file was deleted) it is skipped with a warning; use `--overwrite`
+to replace it.
 
-Timeouts and dropped connections get up to three attempts. Ctrl+C, Ctrl+Break (Windows) and SIGTERM stop
+Timeouts and dropped connections get up to three attempts. Ctrl+C, and SIGTERM stop
 the download cleanly: the partial file and its `.err` marker are kept, the exit code is 130, and the item
-is finished by the next run. A recording still in progress is skipped until a later run.
+is finished by the next run.
 
+Any recording still in progress is skipped until a later run.
+
+## Known Bug
 
 The box advertises each recording's size rounded up to a multiple of 1024 bytes, so a complete download
 is normally a few hundred bytes shorter than that size. A stream that ends fewer than 1024 bytes short
 is saved as complete, with a warning giving the exact numbers. A larger shortfall is treated as an
 interrupted download: it is retried, and if it still fails the partial file keeps its `.err` marker.
 
-If the process is killed outright (`taskkill /F`, `kill -9`, power loss) a `.mpeg.lock` file is left behind
-and later runs report `Already writing (lock file exists)` for that item. Delete the `.mpeg.lock` file and run
+If the process is killed outright a `.mpeg.lock` file may be left behind and later runs report
+`Already writing (lock file exists)` for that item. Delete the `.mpeg.lock` file and run
 again. The same applies to a `.mpeg.lock` file left by an older version.
 
 ## Docker Compose
