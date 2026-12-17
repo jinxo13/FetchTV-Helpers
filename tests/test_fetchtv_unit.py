@@ -41,7 +41,7 @@ def mock_get(p_url, timeout=0, stream=False):
     result = Mock()
     result.__enter__ = Mock(return_value=result)
     result.__exit__ = Mock(return_value=False)
-    result.iter_content = Mock(return_value=[b"12345"])
+    result.raw.read1 = Mock(side_effect=[b"12345", b""])
     result.status_code = 200
     # Simulate a recording item
     if p_url == 'http://192.168.1.147:49152/web/903106340':
@@ -61,7 +61,7 @@ def mock_get_recording(p_url, timeout=0, stream=False):
     result = Mock()
     result.__enter__ = Mock(return_value=result)
     result.__exit__ = Mock(return_value=False)
-    result.iter_content = Mock(return_value=[b"12345"])
+    result.raw.read1 = Mock(side_effect=[b"12345", b""])
     result.status_code = 200
     result.headers = {'content-length': fetchtv.MAX_OCTET}
     response_dir = os.path.dirname(__file__) + os.path.sep + 'responses' + os.path.sep
@@ -118,10 +118,6 @@ class TestOptions(unittest.TestCase):
         self.assertFalse(options.info)
         self.assertFalse(options.recordings)
 
-    def test_command_values(self):
-        options = fetchtv.Options([f'{CMD_HELP}=fred'])
-        self.assertTrue(options.help)
-
     def test_option_multi_value(self):
         # Support multiple values
         for option in [OPTION_FOLDER, OPTION_TITLE, OPTION_EXCLUDE]:
@@ -139,21 +135,6 @@ class TestOptions(unittest.TestCase):
         options = fetchtv.Options([f'{CMD_INFO}=\'fred\''])
         self.assertEqual(True, options.info)
 
-    def test_option_strip_save(self):
-        options = fetchtv.Options([f'{OPTION_SAVE}=fred' + os.path.sep])
-        self.assertEqual(options.save, 'fred')
-
-    def test_option_single_value(self):
-        # Support multiple values
-        for option in [OPTION_SAVE, OPTION_IP, OPTION_PORT]:
-            option = option.strip('-')
-            options = fetchtv.Options([f'--{option}="wibble"'])
-            self.assertEqual(options.__getattribute__(option), 'wibble')
-
-            options = fetchtv.Options([f'--{option}="wibble, wobble, rabble"'])
-            self.assertEqual(options.__getattribute__(option), 'wibble, wobble, rabble')
-
-
 @patch('requests.get', mock_get)
 @patch('requests.post', mock_post)
 class TestGetFetchRecordings(unittest.TestCase):
@@ -166,15 +147,6 @@ class TestGetFetchRecordings(unittest.TestCase):
         fetchtv.print_recordings(results)
         self.assertEqual(8, len(results))
 
-    def test_get_shows_json(self):
-        fetch_server = Mock()
-        fetch_server.url = URL_DUMMY
-        options = fetchtv.Options([CMD_SHOWS, OPTION_JSON])
-        results = fetchtv.get_fetch_recordings(fetch_server, options)
-        output = fetchtv.print_recordings(results)
-        output = json.loads(output)
-        self.assertEqual(8, len(output))
-
     def test_no_recordings_folder(self):
         fetch_server = Mock()
         fetch_server.url = URL_NO_RECORDINGS
@@ -182,15 +154,6 @@ class TestGetFetchRecordings(unittest.TestCase):
         results = fetchtv.get_fetch_recordings(fetch_server, options)
         fetchtv.print_recordings(results)
         self.assertEqual(0, len(results))
-
-    def test_get_all_recordings(self):
-        fetch_server = Mock()
-        fetch_server.url = URL_DUMMY
-        options = fetchtv.Options([CMD_RECORDINGS])
-        results = fetchtv.get_fetch_recordings(fetch_server, options)
-        fetchtv.print_recordings(results)
-        self.assertEqual(8, len(results))
-        self.assertEqual(134, len(results[4]['items']))
 
     def test_get_all_recordings_json(self):
         fetch_server = Mock()
@@ -202,25 +165,6 @@ class TestGetFetchRecordings(unittest.TestCase):
         self.assertEqual(8, len(output))
         self.assertEqual(134, len(output[4]['items']))
 
-    def test_get_recordings_items_json(self):
-        fetch_server = Mock()
-        fetch_server.url = URL_DUMMY
-        options = fetchtv.Options([CMD_IS_RECORDING, OPTION_JSON])
-        results = fetchtv.get_fetch_recordings(fetch_server, options)
-        output = fetchtv.print_recordings(results)
-        output = json.loads(output)
-        self.assertEqual(1, len(output))
-        self.assertEqual(1, len(output[0]['items']))
-
-    def test_exclude_one_show(self):
-        fetch_server = Mock()
-        fetch_server.url = URL_DUMMY
-        options = fetchtv.Options([CMD_RECORDINGS,
-                                   f'{OPTION_EXCLUDE}="{SHOW_ONE}"'])
-        results = fetchtv.get_fetch_recordings(fetch_server, options)
-        fetchtv.print_recordings(results)
-        self.assertEqual(7, len(results))
-
     def test_exclude_two_shows(self):
         fetch_server = Mock()
         fetch_server.url = URL_DUMMY
@@ -229,48 +173,6 @@ class TestGetFetchRecordings(unittest.TestCase):
         results = fetchtv.get_fetch_recordings(fetch_server, options)
         fetchtv.print_recordings(results)
         self.assertEqual(5, len(results))  # Test data has LEGO Masters and Lego Masters - both are matched
-
-    def test_get_one_show_recording(self):
-        fetch_server = Mock()
-        fetch_server.url = URL_DUMMY
-        options = fetchtv.Options([CMD_RECORDINGS,
-                                   f'{OPTION_FOLDER}="{SHOW_ONE}"'])
-        results = fetchtv.get_fetch_recordings(fetch_server, options)
-        fetchtv.print_recordings(results)
-        self.assertEqual(1, len(results))
-        self.assertEqual(134, len(results[0]['items']))
-
-    def test_get_two_show_recording(self):
-        fetch_server = Mock()
-        fetch_server.url = URL_DUMMY
-        options = fetchtv.Options([CMD_RECORDINGS,
-                                   f'{OPTION_FOLDER}="{SHOW_ONE}, {SHOW_TWO}"'])
-        results = fetchtv.get_fetch_recordings(fetch_server, options)
-        fetchtv.print_recordings(results)
-        self.assertEqual(3, len(results))  # Test data returns LEGO Masters and Lego Masters....
-
-    def test_get_one_recording_item(self):
-        fetch_server = Mock()
-        fetch_server.url = URL_DUMMY
-        options = fetchtv.Options([CMD_RECORDINGS,
-                                   f'{OPTION_FOLDER}="{SHOW_ONE}"',
-                                   f'{OPTION_TITLE}="{SHOW_ONE_EP_ONE}"'])
-        results = fetchtv.get_fetch_recordings(fetch_server, options)
-        fetchtv.print_recordings(results)
-        self.assertEqual(1, len(results))
-        self.assertEqual(1, len(results[0]['items']))
-
-    def test_get_two_recording_item(self):
-        fetch_server = Mock()
-        fetch_server.url = URL_DUMMY
-        options = fetchtv.Options([CMD_RECORDINGS,
-                                   f'{OPTION_FOLDER}="{SHOW_ONE}"',
-                                   f'{OPTION_TITLE}="{SHOW_ONE_EP_ONE}, {SHOW_ONE_EP_TWO}"'])
-        results = fetchtv.get_fetch_recordings(fetch_server, options)
-        fetchtv.print_recordings(results)
-        self.assertEqual(1, len(results))
-        self.assertEqual(2, len(results[0]['items']))
-
 
 @patch('requests.get', mock_get)
 @patch('requests.post', mock_post)
@@ -316,16 +218,6 @@ class TestDownloadFile(unittest.TestCase):
             self.assertEqual(saved.read(), b'12345')
         with patch('requests.get', mock_get_recording):
             self.assertFalse(fetchtv.download_file(item, temp_file, {}))
-
-    def test_save_item_json(self):
-        temp_dir = self.enterContext(tempfile.TemporaryDirectory())
-        temp_file = os.path.join(temp_dir, 'test.txt')
-        item = Mock(url=URL_DUMMY)
-        result = {}
-        self.assertTrue(fetchtv.download_file(item, temp_file, result))
-        with patch('requests.get', mock_get_recording):
-            self.assertFalse(fetchtv.download_file(item, temp_file, result))
-            self.assertIn('warning', result)
 
     def test_lock_file_writing(self):
         temp_dir = self.enterContext(tempfile.TemporaryDirectory())

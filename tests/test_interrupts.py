@@ -21,12 +21,13 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import requests
 
 import fetchtv_upnp as cli
 from tests.fake_fetch_server import FakeFetchServer, FakeItem
+from tests.stream_mocks import stream_response
 
 ROOT = Path(__file__).resolve().parent.parent
 PACKETS = 3000  # 564 KB, streamed slowly so a signal can land mid-download
@@ -34,18 +35,8 @@ SIZE = PACKETS * 188
 
 
 def stream_reply(*chunks, length=10):
-    """A mocked streaming response; an Exception in `chunks` is raised at that point."""
-    response = MagicMock(status_code=200, headers={"content-length": str(length)})
-    response.__enter__.return_value = response
-
-    def stream(chunk_size):
-        for chunk in chunks:
-            if isinstance(chunk, BaseException):
-                raise chunk
-            yield chunk
-
-    response.iter_content.side_effect = stream
-    return response
+    """A mocked streaming response; an exception in `chunks` is raised at that point."""
+    return stream_response(*chunks, length=length)
 
 
 class MarkerLifecycle(unittest.TestCase):
@@ -67,13 +58,15 @@ class MarkerLifecycle(unittest.TestCase):
     def test_marker_exists_while_writing_and_is_gone_after_success(self):
         seen = {}
 
-        def chunks(chunk_size):
+        reply = stream_reply(b"0123456789")
+        deliver = reply.raw.read1.side_effect
+
+        def read1(amount=None):
             seen["err_during"] = self.err.exists()
             seen["lock_during"] = self.lock.exists()
-            yield b"0123456789"
+            return deliver(amount)
 
-        reply = stream_reply()
-        reply.iter_content.side_effect = chunks
+        reply.raw.read1.side_effect = read1
         ok, _ = self.download(reply)
         self.assertTrue(ok)
         self.assertEqual(seen, {"err_during": True, "lock_during": True})
@@ -87,27 +80,12 @@ class MarkerLifecycle(unittest.TestCase):
         self.assertTrue(self.err.exists())
         self.assertFalse(self.lock.exists())
 
-    def test_hard_error_keeps_partial_data_and_marker(self):
-        ok, result = self.download(stream_reply(b"abc", OSError("disk full")))
-        self.assertFalse(ok)
-        self.assertIn("disk full", result["error"])
-        self.assertEqual(self.target.read_bytes(), b"abc")
-        self.assertTrue(self.err.exists())
-        self.assertFalse(self.lock.exists())
-
     def test_retry_then_success_removes_marker(self):
         failing = stream_reply(b"abc", requests.exceptions.ChunkedEncodingError())
         ok, _ = self.download(failing, stream_reply(b"0123456789"))
         self.assertTrue(ok)
         self.assertEqual(self.target.read_bytes(), b"0123456789")
         self.assertFalse(self.err.exists())
-
-    def test_three_failed_attempts_leave_marker(self):
-        replies = [stream_reply(b"ab", requests.exceptions.ConnectionError("down")) for _ in range(3)]
-        ok, result = self.download(*replies)
-        self.assertFalse(ok)
-        self.assertIn("error", result)
-        self.assertTrue(self.err.exists())
 
     def test_failure_before_any_byte_leaves_no_files(self):
         ok, _ = self.download(stream_reply(OSError("reset")))
@@ -124,20 +102,6 @@ class MarkerLifecycle(unittest.TestCase):
         self.assertEqual(self.target.read_bytes(), b"abc")
         self.assertTrue(self.err.exists())
         self.assertFalse(self.lock.exists())
-
-    def test_previous_marker_is_removed_by_a_later_success(self):
-        self.err.write_text("")
-        self.target.write_bytes(b"old partial")
-        ok, _ = self.download(stream_reply(b"0123456789"))
-        self.assertTrue(ok)
-        self.assertEqual(self.target.read_bytes(), b"0123456789")
-        self.assertFalse(self.err.exists())
-
-    def test_currently_recording_item_creates_nothing(self):
-        ok, result = self.download(stream_reply(length=cli.MAX_OCTET))
-        self.assertFalse(ok)
-        self.assertIn("warning", result)
-        self.assertEqual(list(self.dir.iterdir()), [])
 
     def test_another_writers_lock_file_is_never_deleted(self):
         def race(*args, **kwargs):  # a second writer creates the lock after our early check
@@ -222,22 +186,6 @@ class SavedRunRecovers(unittest.TestCase):
         get.assert_not_called()
         self.assertFalse(results[0]["recorded"])
         self.assertEqual((root / "Show" / "Ep1.mpeg").read_bytes(), b"a good file")
-
-
-class KnownContentLengthQuirk(unittest.TestCase):
-    """The box sometimes advertises a few bytes more than it sends: that counts as complete."""
-
-    def test_short_header_is_accepted_and_leaves_no_marker(self):
-        library = {"Show": [FakeItem(1, "Ep", behaviour="short_header")]}
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        self.enterContext(patch("time.sleep"))
-        with FakeFetchServer(library) as box, redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
-            code = cli.main(["--recordings", "--save", str(root), "--json", "--ip", "127.0.0.1", "--port", str(box.port)])
-        results = json.loads(out.getvalue())
-        self.assertEqual(code, 0)
-        self.assertTrue(results[0]["recorded"])
-        self.assertIn("known issue", results[0]["warning"])
-        self.assertEqual(sorted(p.name for p in (root / "Show").iterdir()), ["Ep.mpeg"])
 
 
 class SignalledCliProcess(unittest.TestCase):

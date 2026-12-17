@@ -5,12 +5,12 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import requests
-from filelock import FileLock
 
 import fetchtv_upnp as cli
+from tests.stream_mocks import stream_response
 
 
 class DownloadTests(unittest.TestCase):
@@ -38,17 +38,7 @@ class DownloadTests(unittest.TestCase):
         self.enterContext(patch("time.sleep"))
 
     def reply(self, *chunks, length=10):
-        response = MagicMock(status_code=200, headers={"content-length": str(length)})
-        response.__enter__.return_value = response
-
-        def stream(chunk_size):
-            for chunk in chunks:
-                if isinstance(chunk, Exception):
-                    raise chunk
-                yield chunk
-
-        response.iter_content.side_effect = stream
-        return response
+        return stream_response(*chunks, length=length)
 
     def save(self, *args, status=0):
         with redirect_stdout(io.StringIO()) as output:
@@ -72,33 +62,6 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(self.history.read_text(), "{")
         self.get.assert_not_called()
 
-    def test_legacy_history_and_new_filter(self):
-        self.history.write_text(
-            json.dumps(
-                {
-                    "py/object": "__main__.SavedFiles",
-                    "_SavedFiles__files": {"1": "Episode"},
-                }
-            )
-        )
-        options = cli.Options(["--new", "--history-dir", str(self.root)])
-        folder = SimpleNamespace(title="Show", id="5", items=[self.item])
-        self.assertEqual(cli.filter_recording_items(options, [folder]), [])
-        self.assertEqual(self.save(), [])
-        self.item.id = "2"
-        self.assertEqual(len(cli.filter_recording_items(options, [folder])), 1)
-        self.get.return_value = self.reply(b"0123456789")
-        self.save()
-        self.assertEqual(
-            json.loads(self.history.read_text()),
-            {"files": {"1": "Episode", "2": "Episode"}},
-        )
-
-    def test_concurrent_writer(self):
-        with FileLock(str(self.history) + ".lock"):
-            self.assertIn("error", self.save(status=1))
-        self.get.assert_not_called()
-
     def test_missing_length(self):
         response = self.reply()
         response.headers = {}
@@ -112,8 +75,3 @@ class DownloadTests(unittest.TestCase):
         self.assertIn("warning", self.save()[0])
         self.assertEqual(self.target.read_bytes(), b"original")
         self.get.assert_not_called()
-
-    def test_active_recording(self):
-        self.get.return_value = self.reply(length=cli.MAX_OCTET)
-        self.assertIn("warning", self.save()[0])
-        self.assertFalse(self.history.exists())

@@ -12,6 +12,8 @@ Run standalone to point the CLI at it:
 
 import argparse
 import re
+import socket
+import struct
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -36,13 +38,36 @@ CMS_SCPD = (
 
 
 class FakeItem:
-    def __init__(self, item_id, title, packets=400, behaviour="ok", duration="0:00:30"):
+    """One recording. `behaviour` selects how its stream is served:
+
+    ok            a normal stream
+    kib_rounded   like a real Fetch box: Content-Length (and the listed size) is the real length
+                  rounded UP to a multiple of 1024, and the stream ends short of it
+    short_header  Content-Length is `header_extra` bytes more than the stream really holds
+    recording     the "still recording" Content-Length marker
+    truncate      the connection is closed half way, every time
+    flaky_once    ... only on the first request          reset_once   a TCP reset half way, first request only
+    stall_once    the stream stalls half way, first request only
+    nolength      no Content-Length header               slow         the body trickles out (to be interrupted)
+    """
+
+    def __init__(self, item_id, title, packets=400, behaviour="ok", duration="0:00:30", header_extra=100):
         self.id = str(item_id)
         self.title = title
-        self.size = packets * TS_PACKET
-        self.behaviour = behaviour  # ok | recording | truncate | flaky_once | nolength | slow | short_header
+        self.size = packets * TS_PACKET  # the real length of the stream
+        self.behaviour = behaviour
+        self.header_extra = header_extra
         self.duration = duration
         self.hits = 0
+
+    @property
+    def advertised_size(self):
+        """The Content-Length header, which is also the size listed by Browse."""
+        if self.behaviour == "kib_rounded":
+            return -(-self.size // 1024) * 1024
+        if self.behaviour == "short_header":
+            return self.size + self.header_extra
+        return self.size
 
     def body(self):
         out = bytearray()
@@ -185,11 +210,17 @@ class FakeFetchServer:
             "<upnp:class>object.item.videoItem.movie</upnp:class>"
             f"<dc:title>{escape(item.title)}</dc:title><description>Fake {escape(item.title)}</description>"
             '<res protocolInfo="http-get:*:video/vnd.dlna.mpeg-tts:DLNA.ORG_PN=AVC_TS_MP_HD_AAC;DLNA.ORG_OP=01" '
-            f'size="{item.size}" duration="{item.duration}" parentTaskName="{escape(show, {chr(34): '&quot;'})}">'
+            f'size="{item.advertised_size}" duration="{item.duration}" parentTaskName="{escape(show, {chr(34): '&quot;'})}">'
             f"http://{host}/web/{item.id}</res></item>"
         )
 
     def _stream(self, handler, item_id):
+        try:
+            self._serve_stream(handler, item_id)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the client hung up, for example after reading only the headers
+
+    def _serve_stream(self, handler, item_id):
         item = self._item(item_id)
         if item is None:
             return handler._send("not found", "text/plain", 404)
@@ -201,20 +232,32 @@ class FakeFetchServer:
             handler.send_header("Content-Length", str(MAX_OCTET))
             handler.end_headers()
             return  # no body; the client should not read it
-        if item.behaviour == "short_header":  # advertises 100 bytes more than it sends (a Fetch quirk)
-            handler.send_header("Content-Length", str(len(body) + 100))
-        elif item.behaviour != "nolength":
-            handler.send_header("Content-Length", str(len(body)))
+        if item.behaviour != "nolength":
+            handler.send_header("Content-Length", str(item.advertised_size))
         handler.end_headers()
-        if item.behaviour == "short_header":
-            handler.wfile.write(body)
+        first_hit = item.hits == 1
+        if item.behaviour in ("short_header", "kib_rounded"):
+            handler.wfile.write(body)  # the whole real stream, then the connection closes short of the header
             handler.close_connection = True
             return
-        if item.behaviour == "truncate" or (item.behaviour == "flaky_once" and item.hits == 1):
+        if item.behaviour == "truncate" or (item.behaviour == "flaky_once" and first_hit):
             handler.wfile.write(body[: len(body) // 2])
             handler.wfile.flush()
             handler.close_connection = True
             return  # drop the connection mid-stream
+        if item.behaviour == "reset_once" and first_hit:
+            handler.wfile.write(body[: len(body) // 2])
+            handler.wfile.flush()
+            handler.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            handler.connection.close()  # closing with linger 0 sends a TCP RST
+            handler.close_connection = True
+            return
+        if item.behaviour == "stall_once" and first_hit:
+            handler.wfile.write(body[: len(body) // 2])
+            handler.wfile.flush()
+            threading.Event().wait(5)  # not time.sleep: tests patch that to skip retry delays
+            handler.close_connection = True
+            return
         if item.behaviour == "slow":  # trickle the body so a test can interrupt mid-download
             try:
                 for i in range(0, len(body), 8192):

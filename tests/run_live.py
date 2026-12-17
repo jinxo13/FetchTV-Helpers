@@ -27,13 +27,12 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 LIVE = ["tests.test_fetchtv_live"]
-LEGACY_LIVE = ["tests.test_fetchtv_integration"]
 # Every other test module is offline. They are discovered rather than listed, so a new test
 # file can never be silently left out of this runner.
 OFFLINE = sorted(
     f"tests.{p.stem}"
     for p in (ROOT / "tests").glob("test_*.py")
-    if f"tests.{p.stem}" not in LIVE + LEGACY_LIVE
+    if f"tests.{p.stem}" not in LIVE
 )
 
 
@@ -78,7 +77,6 @@ def main():
     ap.add_argument("--download", action="store_true", help="also download one small recording to a temp dir")
     ap.add_argument("--max-mb", type=float, default=300, help="largest recording the download test may pick")
     ap.add_argument("--no-discovery", action="store_true", help="skip SSDP multicast discovery tests")
-    ap.add_argument("--skip-legacy", action="store_true", help="skip the older tests/test_fetchtv_integration.py")
     ap.add_argument("--offline-only", action="store_true")
     ap.add_argument("--skip-offline", action="store_true")
     ap.add_argument("--report", default="fetchtv_test_report.txt")
@@ -118,12 +116,10 @@ def main():
             )
             os.environ["FETCHTV_LIVE_DISCOVERY"] = "0" if args.no_discovery else "1"
             os.environ["FETCHTV_LIVE_DOWNLOAD"] = "1" if args.download else "0"
-            for module in LIVE + ([] if args.skip_legacy else LEGACY_LIVE):
+            for module in LIVE:
                 sys.modules.pop(module, None)  # these read the environment at import time
                 importlib.import_module(module)
-            summary.append(run_stage("LIVE (new suite)", LIVE, out, verbosity))
-            if not args.skip_legacy:
-                summary.append(run_stage("LIVE (legacy integration tests)", LEGACY_LIVE, out, verbosity))
+            summary.append(run_stage("LIVE", LIVE, out, verbosity))
 
         _print_summary(summary, out)
         out.write(f"Full log: {Path(args.report).resolve()}\n")

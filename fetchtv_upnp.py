@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import ipaddress
 import json
 import os
 import re
@@ -7,6 +8,7 @@ import signal
 import sys
 import tempfile
 import time
+from dataclasses import dataclass
 
 from tqdm import tqdm
 from pathlib import Path
@@ -17,7 +19,7 @@ import requests
 from filelock import FileLock
 
 import helpers.upnp as upnp
-from urllib3.exceptions import IncompleteRead
+from urllib3.exceptions import HTTPError as Urllib3Error, IncompleteRead, ProtocolError
 
 SAVE_FILE = "fetchtv_save_list.json"
 FETCHTV_PORT = 49152
@@ -26,10 +28,14 @@ CONST_ERR = ".err"
 CONST_MPEG = ".mpeg"
 MAX_FILENAME = 255
 MAX_OCTET = 4398046510080
+# Defaults for the transfer options (see Transfer): each can be changed with a command line flag.
 DOWNLOAD_TIMEOUT = (10, 60)  # (connect, read) in seconds: time to connect, time to wait for the next bytes
 MAX_ATTEMPTS = 3  # tries per download for transient network errors
-CHUNK_SIZE = 8192
-LENGTH_QUIRK_TOLERANCE = 4 * 1024  # a stream this many bytes (or fewer) short of Content-Length counts as complete
+RETRY_WAIT = 1.0  # seconds before the first retry; doubles each time (1s, 2s, 4s ...)
+CHUNK_SIZE = 64 * 1024
+# The box advertises sizes rounded UP to a multiple of 1024 bytes, so a complete recording can end
+# up to 1023 bytes short of its Content-Length. A stream with fewer bytes than this missing counts as complete.
+LENGTH_QUIRK_TOLERANCE = 1024
 
 
 class SavedFiles:
@@ -79,6 +85,28 @@ def split_list(value):
     return [part.strip() for part in unquote(value).split(",") if part.strip()]
 
 
+def _number(kind, minimum, inclusive=False):
+    """argparse type for a number that must be above (or at least, if inclusive) `minimum`."""
+
+    def parse(text):
+        try:
+            value = kind(text)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"{text!r} is not a valid {kind.__name__}") from None
+        if value < minimum or (value == minimum and not inclusive):
+            raise argparse.ArgumentTypeError(f"must be {'at least' if inclusive else 'more than'} {minimum}")
+        return value
+
+    return parse
+
+
+def _ipv4(text):
+    try:
+        return str(ipaddress.IPv4Address(text))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not an IPv4 address") from None
+
+
 class Options:
     INSTANCE = None
 
@@ -109,6 +137,42 @@ class Options:
         )
         parser.add_argument(
             "--json", action="store_true", help="Output one JSON document"
+        )
+        # Advanced: each can also be set with the environment variable shown, e.g. in docker compose.
+        tuning = parser.add_argument_group("advanced options")
+        env = os.environ.get
+        tuning.add_argument(
+            "--connect-timeout", type=_number(float, 0), metavar="SECONDS",
+            default=env("FETCHTV_CONNECT_TIMEOUT"),
+            help=f"seconds to open a connection (default {DOWNLOAD_TIMEOUT[0]}; $FETCHTV_CONNECT_TIMEOUT)",
+        )
+        tuning.add_argument(
+            "--read-timeout", type=_number(float, 0), metavar="SECONDS",
+            default=env("FETCHTV_READ_TIMEOUT"),
+            help=f"seconds to wait for more data before giving up on a stalled download "
+            f"(default {DOWNLOAD_TIMEOUT[1]}; $FETCHTV_READ_TIMEOUT)",
+        )
+        tuning.add_argument(
+            "--max-attempts", type=_number(int, 1, inclusive=True), metavar="N",
+            default=env("FETCHTV_MAX_ATTEMPTS"),
+            help=f"tries per download for network errors "
+            f"(default {MAX_ATTEMPTS}; $FETCHTV_MAX_ATTEMPTS)",
+        )
+        tuning.add_argument(
+            "--retry-wait", type=_number(float, 0, inclusive=True), metavar="SECONDS",
+            default=env("FETCHTV_RETRY_WAIT"),
+            help=f"wait before the first retry, doubling each time (default {RETRY_WAIT:g}; $FETCHTV_RETRY_WAIT)",
+        )
+        tuning.add_argument(
+            "--discovery-timeout", type=_number(float, 0), metavar="SECONDS",
+            default=env("FETCHTV_DISCOVERY_TIMEOUT"),
+            help=f"seconds to listen for SSDP replies (default {upnp.DISCOVERY_TIMEOUT}; "
+            "$FETCHTV_DISCOVERY_TIMEOUT). Not used with --ip",
+        )
+        tuning.add_argument(
+            "--bind", type=_ipv4, metavar="LOCAL_IP", default=env("FETCHTV_BIND"),
+            help="local IPv4 address (network adapter) to send the SSDP discovery from. "
+            "Not used with --ip ($FETCHTV_BIND)",
         )
         # Legacy command flags accepted an ignored value and had fixed precedence.
         args = [
@@ -144,6 +208,28 @@ def create_valid_filename(filename):
     if not result:
         raise ValueError("Empty or invalid recording name")
     return result.encode()[:MAX_FILENAME].decode(errors="ignore")
+
+
+@dataclass(frozen=True)
+class Transfer:
+    """How hard to try when downloading. Built from the command line by from_options()."""
+
+    connect_timeout: float = DOWNLOAD_TIMEOUT[0]  # seconds to open a connection
+    read_timeout: float = DOWNLOAD_TIMEOUT[1]  # seconds to wait for the next bytes before giving up
+    max_attempts: int = MAX_ATTEMPTS  # tries per download
+    retry_wait: float = RETRY_WAIT  # seconds before the first retry; doubles each time
+
+    @property
+    def timeout(self):
+        return (self.connect_timeout, self.read_timeout)
+
+    @classmethod
+    def from_options(cls, options):
+        values = {}
+        for name in ("connect_timeout", "read_timeout", "max_attempts", "retry_wait"):
+            if getattr(options, name, None) is not None:
+                values[name] = getattr(options, name)
+        return cls(**values)
 
 
 class PartialDownload:
@@ -218,35 +304,63 @@ def _is_retryable(err):
     )
 
 
-def _received_before_length_quirk(err, response):
-    """Bytes received if `err` is the known Fetch quirk, otherwise None.
+def _read_chunks(response):
+    """Yield the response body as it arrives.
 
-    The box sometimes advertises a Content-Length slightly larger than the stream it sends,
-    which surfaces as an IncompleteRead. That is not a failure when only a few KB are missing.
+    This uses read1() instead of iter_content(): when a stream ends short of its Content-Length,
+    urllib3 raises IncompleteRead from the read that hits the end, and the bytes of that read
+    (up to a whole chunk) are lost with it. read1() hands over whatever has arrived, so every
+    byte reaches the file before the error. urllib3 errors become the requests exceptions that
+    iter_content() would have raised, so retry handling is unchanged.
     """
-    try:
-        if not isinstance(err.args[0].args[1], IncompleteRead):
-            return None
-    except (IndexError, AttributeError):
-        return None  # some other error
-    received = int(response.raw.tell())
-    missing = int(response.headers.get("content-length")) - received
-    return received if missing < LENGTH_QUIRK_TOLERANCE else None
+    while True:
+        try:
+            chunk = response.raw.read1(CHUNK_SIZE)
+        except ProtocolError as err:  # connection reset, or the stream ended early (IncompleteRead)
+            raise requests.exceptions.ChunkedEncodingError(err) from err
+        except Urllib3Error as err:  # read timeout and the like
+            raise requests.exceptions.ConnectionError(err) from err
+        if not chunk:
+            return
+        yield chunk
+
+
+def _is_incomplete_read(err):
+    """True if the stream ended cleanly but short of its Content-Length, as opposed to a
+    connection reset, a timeout or a local write error."""
+    cause = err.args[0] if err.args else None
+    return isinstance(err, requests.exceptions.ChunkedEncodingError) and any(
+        isinstance(arg, IncompleteRead) for arg in getattr(cause, "args", ())
+    )
+
+
+def _length_quirk_shortfall(err, total_length, written):
+    """The number of missing bytes if `err` is the known Fetch quirk, otherwise None.
+
+    The box advertises a Content-Length rounded up to a multiple of 1024, so a complete
+    stream ends a little short (fewer than 1024 bytes). That is not a failure.
+    """
+    missing = total_length - written
+    if _is_incomplete_read(err) and 0 < missing < LENGTH_QUIRK_TOLERANCE:
+        return missing
+    return None
 
 
 def _copy_stream(response, out, total_length):
     with tqdm(total=total_length, unit="B", unit_scale=True) as bar:
-        for chunk in response.iter_content(chunk_size=CHUNK_SIZE):
-            if chunk:  # filter out keep-alive new chunks
-                out.write(chunk)
-                bar.update(len(chunk))
+        for chunk in _read_chunks(response):
+            out.write(chunk)
+            bar.update(len(chunk))
+    if out.bytes_written < total_length:  # ended early without urllib3 raising: never call that complete
+        raise requests.exceptions.ChunkedEncodingError(ProtocolError(
+            "Connection broken", IncompleteRead(out.bytes_written, total_length - out.bytes_written)))
 
 
-def _download_once(item, filename, json_result):
+def _download_once(item, filename, json_result, transfer):
     """Make one attempt. Returns True when the file is complete and False when the item was
     deliberately skipped (a warning is recorded). Any failure is raised; PartialDownload has
     then already kept the data received so far."""
-    with requests.get(item.url, stream=True, timeout=DOWNLOAD_TIMEOUT) as response:
+    with requests.get(item.url, stream=True, timeout=transfer.timeout) as response:
         response.raise_for_status()
         total_length = int(response.headers.get("content-length"))
         if total_length == MAX_OCTET:
@@ -257,39 +371,40 @@ def _download_once(item, filename, json_result):
             try:
                 _copy_stream(response, out, total_length)
             except (OSError, ValueError) as err:
-                received = _received_before_length_quirk(err, response)
-                if received is None:
+                if _length_quirk_shortfall(err, total_length, out.bytes_written) is None:
                     raise
                 _warn(
                     json_result,
                     f"Handling known issue where content header size {total_length}, "
-                    f"doesn't match actual size {received}, continuing...",
+                    f"doesn't match actual size {out.bytes_written}, continuing...",
                 )
             out.complete()
     return True
 
 
-def download_file(item, filename, json_result):
+def download_file(item, filename, json_result, transfer=None):
     """Download item.url to `filename`, retrying transient network errors.
 
     Returns True if the file was written completely. On False, json_result holds a
     "warning" (skipped on purpose) or an "error". See PartialDownload for the marker files
-    left behind by an interrupted or failed download.
+    left behind by an interrupted or failed download. A retry starts the file again: the
+    box's Range answers are not a usable continuation of its normal stream.
     """
+    transfer = transfer or Transfer()
     print_item("Writing: [%s] to [%s]" % (item.title, filename))
     if os.path.exists(filename + CONST_LOCK):
         _warn(json_result, "Already writing (lock file exists)")
         return False
 
-    for attempt in range(1, MAX_ATTEMPTS + 1):
+    for attempt in range(1, transfer.max_attempts + 1):
         try:
-            return _download_once(item, filename, json_result)
+            return _download_once(item, filename, json_result, transfer)
         except FileExistsError:
             _warn(json_result, "Already writing (lock file exists) skipping")
             return False
         except Exception as err:
-            if attempt < MAX_ATTEMPTS and _is_retryable(err):
-                time.sleep(2 ** (attempt - 1))  # 1s, then 2s
+            if attempt < transfer.max_attempts and _is_retryable(err):
+                time.sleep(transfer.retry_wait * 2 ** (attempt - 1))  # e.g. 1s, then 2s
                 continue
             return _fail(json_result, err)
 
@@ -348,8 +463,8 @@ def has_title_match(item, options):
     )
 
 
-def is_recording(item):
-    with requests.get(item.url, stream=True, timeout=DOWNLOAD_TIMEOUT) as r:
+def is_recording(item, transfer=None):
+    with requests.get(item.url, stream=True, timeout=(transfer or Transfer()).timeout) as r:
         r.raise_for_status()
         total_length = int(r.headers.get("content-length", "0"))
         return total_length == MAX_OCTET
@@ -381,7 +496,7 @@ def filter_recording_items(options, recordings):
                     continue
 
                 # Only include recording item if requested
-                if not options.is_recording or is_recording(item):
+                if not options.is_recording or is_recording(item, Transfer.from_options(options)):
                     result["items"].append(item)
 
         if (options.is_recording or history) and not result["items"]:
@@ -392,27 +507,44 @@ def filter_recording_items(options, recordings):
     return results
 
 
-def discover_fetch(ip=False, port=False):
-    print_heading("Starting Discovery")
-    try:
-        location_urls = (
-            upnp.discover_pnp_locations()
-            if not ip
-            else ["http://%s:%i/MediaServer.xml" % (ip, port)]
-        )
-        for location in location_urls:
-            try:
-                locations = upnp.parse_locations([location])
-                if locations[0].manufacturerURL == "http://www.fetch.com/":
-                    print_heading("Discovery successful", locations[0].url)
-                    return locations[0]
-            except upnp.UpnpError:
-                # Bad location
-                pass
-    except upnp.UpnpError as err:
-        print_error(err)
+def discover_fetch(ip=False, port=False, discovery_timeout=None, bind=None):
+    """Find the Fetch box: by SSDP multicast discovery, or by connecting straight to an IP.
 
-    print_heading("Discovery failed", "ERROR: Unable to locate Fetch UPNP service")
+    With an explicit IP no discovery happens: the box's description is fetched from that
+    address and checked to be a Fetch box. Returns the server, or None. When a direct
+    connection fails, the reason (refused, timeout, not a Fetch box) is printed.
+    """
+    direct = bool(ip)
+    target = "%s:%i" % (ip, port)
+    if direct:
+        print_heading("Connecting directly (no discovery)", target)
+        location_urls = ["http://%s/MediaServer.xml" % target]
+    else:
+        print_heading("Discovering Fetch box (SSDP multicast)")
+        try:
+            location_urls = upnp.discover_pnp_locations(discovery_timeout, bind)
+        except upnp.UpnpError as err:
+            print_error(err)
+            location_urls = []
+    reasons = []
+    for location in location_urls:
+        try:
+            locations = upnp.parse_locations([location])
+            if locations and locations[0].manufacturerURL == "http://www.fetch.com/":
+                print_heading(
+                    "Connected" if direct else "Discovery successful", locations[0].url
+                )
+                return locations[0]
+            if locations:
+                reasons.append(f"{location} is not a Fetch TV box")
+        except upnp.UpnpError as err:
+            reasons.append(str(err))  # a bad location; keep looking
+    if direct:
+        for reason in reasons:
+            print_error(reason)
+        print_heading("Connection failed", f"Unable to connect to a Fetch box at {target}")
+    else:
+        print_heading("Discovery failed", "Unable to locate Fetch UPnP service")
     return None
 
 
@@ -420,10 +552,11 @@ def save_recordings(recordings, options):
     root = Path(options.save)
     root.mkdir(parents=True, exist_ok=True)
     with FileLock(root / (SAVE_FILE + CONST_LOCK), timeout=0):
-        return save_locked(recordings, root, options.overwrite)
+        return save_locked(recordings, root, options.overwrite, Transfer.from_options(options))
 
 
-def save_locked(recordings, root, overwrite):
+def save_locked(recordings, root, overwrite, transfer=None):
+    transfer = transfer or Transfer()
     history = SavedFiles.load(root)
     results = []
     targets = set()
@@ -470,7 +603,7 @@ def save_locked(recordings, root, overwrite):
                     continue
 
             targets.add(target)
-            if download_file(item, str(target), result):
+            if download_file(item, str(target), result, transfer):
                 history.add_file(item)
                 result["recorded"] = True
     if not results:
@@ -478,9 +611,13 @@ def save_locked(recordings, root, overwrite):
     return results
 
 
+def _text_stream():
+    """Human-readable text goes to stdout, or to stderr in --json mode so stdout stays one JSON document."""
+    return sys.stderr if Options.INSTANCE and Options.INSTANCE.json else sys.stdout
+
+
 def print_item(param, level=1):
-    stream = sys.stderr if Options.INSTANCE and Options.INSTANCE.json else sys.stdout
-    print("  " * level + str(param), file=stream)
+    print("  " * level + str(param), file=_text_stream())
 
 
 def print_warning(param, level=2):
@@ -527,9 +664,7 @@ def print_recordings(recordings):
 
 
 def print_heading(param, value=""):
-    if Options.INSTANCE and Options.INSTANCE.json:
-        return
-    print(f"[+] {param}: {value}")
+    print(f"[+] {param}: {value}", file=_text_stream())
 
 
 def install_interrupt_handlers():
@@ -564,9 +699,13 @@ def main(argv=None):
         port = int(options.port or FETCHTV_PORT)
         if not 1 <= port <= 65535:
             raise ValueError("Invalid port")
-        server = discover_fetch(options.ip, port)
+        server = discover_fetch(options.ip, port, options.discovery_timeout, options.bind)
         if not server:
-            raise upnp.UpnpError("Unable to locate Fetch UPnP service")
+            raise upnp.UpnpError(
+                f"Unable to connect to a Fetch box at {options.ip}:{port}"
+                if options.ip
+                else "Unable to locate Fetch UPnP service"
+            )
         if options.info:
             if options.json:
                 print(json.dumps(vars(server)))

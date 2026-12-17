@@ -81,12 +81,14 @@ def get_xml_attr(xml, name, default=""):
     return xml.attrib[name] if name in xml.attrib.keys() else default
 
 
-def discover_pnp_locations():
+def discover_pnp_locations(timeout=None, bind=None):
     """
     Send a multicast message tell all the pnp services that we are looking
     For them. Keep listening for responses for up to three seconds. Parse the URL out of the
     'location' field in the HTTP header and store for later analysis.
 
+    @param timeout seconds to listen (default DISCOVERY_TIMEOUT)
+    @param bind local IPv4 address of the network adapter to use (default: the system's choice)
     @return the set of advertised upnp locations
     """
     locations = set()
@@ -102,8 +104,11 @@ def discover_pnp_locations():
 
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
+        if bind:
+            sock.bind((bind, 0))  # replies come back to this adapter
+            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(bind))
         sock.sendto(ssdp_discover.encode("ASCII"), ("239.255.255.250", 1900))
-        deadline = time.monotonic() + DISCOVERY_TIMEOUT
+        deadline = time.monotonic() + (DISCOVERY_TIMEOUT if timeout is None else timeout)
         while (remaining := deadline - time.monotonic()) > 0:
             sock.settimeout(remaining)
             data = sock.recvfrom(1024)[0]  # buffer size is 1024 bytes

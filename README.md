@@ -77,6 +77,24 @@ fetchtv-upnp --recordings --exclude "News,Sport" --save ./recordings
 Diagnostics go to standard error. Exit codes are 0 for success, 1 for a failed operation, 2 for invalid
 arguments and 130 when interrupted (Ctrl+C, Ctrl+Break or SIGTERM).
 
+### Advanced options
+
+The defaults suit most boxes. Each option can also be set with an environment variable, which is the
+easy way to change them in Docker Compose (`environment:`); a flag on the command line wins.
+
+| Option | Environment variable | Default | Meaning |
+|---|---|---|---|
+| `--connect-timeout SECONDS` | `FETCHTV_CONNECT_TIMEOUT` | 10 | time to open a connection to the box |
+| `--read-timeout SECONDS` | `FETCHTV_READ_TIMEOUT` | 60 | how long a download may stall before it is retried |
+| `--max-attempts N` | `FETCHTV_MAX_ATTEMPTS` | 3 | tries per download; a retry starts the file again |
+| `--retry-wait SECONDS` | `FETCHTV_RETRY_WAIT` | 1 | wait before the first retry, doubling each time (1 s, 2 s, 4 s ...) |
+| `--discovery-timeout SECONDS` | `FETCHTV_DISCOVERY_TIMEOUT` | 3 | how long to listen for SSDP replies |
+| `--bind LOCAL_IP` | `FETCHTV_BIND` | system choice | local IPv4 address (network adapter) to send discovery from |
+
+`--discovery-timeout` and `--bind` only apply to multicast discovery: with `--ip` the box is contacted
+directly and nothing is discovered. The 1024-byte size rounding described below is a fixed behaviour of the
+box and is not configurable.
+
 ## Downloads and upgrades
 The saved history is kept in the file `fetchtv_save_list.json` in the download directory.
 Back it up before upgrading. The first successful save will convert the previous history file
@@ -95,6 +113,12 @@ complete ones, so use `--overwrite` for any you suspect.
 Timeouts and dropped connections get up to three attempts. Ctrl+C, Ctrl+Break (Windows) and SIGTERM stop
 the download cleanly: the partial file and its `.err` marker are kept, the exit code is 130, and the item
 is finished by the next run. A recording still in progress is skipped until a later run.
+
+
+The box advertises each recording's size rounded up to a multiple of 1024 bytes, so a complete download
+is normally a few hundred bytes shorter than that size. A stream that ends fewer than 1024 bytes short
+is saved as complete, with a warning giving the exact numbers. A larger shortfall is treated as an
+interrupted download: it is retried, and if it still fails the partial file keeps its `.err` marker.
 
 If the process is killed outright (`taskkill /F`, `kill -9`, power loss) a `.mpeg.lock` file is left behind
 and later runs report `Already writing (lock file exists)` for that item. Delete the `.mpeg.lock` file and run
@@ -177,11 +201,13 @@ signals sent to a running process.
 | `test_cli_edge_cases.py` | arguments, history file, filters, file names |
 | `test_downloads.py` | saving, retries, history and existing files, with mocked HTTP |
 | `test_partial_download.py` | the `.lock` / `.err` files and the Content-Length quirk |
+| `test_options.py` | the tuning options: timeouts, attempts, retry wait, discovery timeout and adapter |
+| `test_stream_integrity.py` | no byte is lost, and a short file is never reported complete: the box's size rounding, resets, stalls and retries |
 | `test_interrupts.py` | Ctrl+C, SIGTERM and Ctrl+Break during a download, and recovery on the next run |
 | `test_fake_box_e2e.py` | the command line end to end against the fake box |
 | `test_scheduler.py` | the Docker scheduler: intervals, failures, stopping, health check, and the Docker and compose files |
 | `test_packaging.py` | the program runs without the `tests` folder, as in the Docker image |
-| `test_fetchtv_live.py`, `test_fetchtv_integration.py` | live tests, skipped unless enabled (see below) |
+| `test_fetchtv_live.py` | live tests against a real box, skipped unless enabled (see below) |
 | `fake_fetch_server.py` | the fake box itself (not a test) |
 
 A test marked `@unittest.expectedFailure` documents a known bug and is reported as an "expected failure".
@@ -223,8 +249,7 @@ few streams. Run everything, offline tests first, with
 python tests/run_live.py --ip 192.168.1.10
 ```
 
-This checks that the box is reachable, runs the offline tests, the live tests and the original integration
-tests, prints a summary and writes the full log to `fetchtv_test_report.txt`. Exit codes are 0 for success, 1 for
+This checks that the box is reachable, runs the offline tests and the live tests, prints a summary and writes the full log to `fetchtv_test_report.txt`. Exit codes are 0 for success, 1 for
 test failures and 3 when the box cannot be reached.
 
 | Option | Effect |
@@ -232,8 +257,7 @@ test failures and 3 when the box cannot be reached.
 | `--port N` | box port (default 49152) |
 | `--download` | also download one small completed recording to a temporary folder and check its size against the box's Content-Length, that it is a valid MPEG transport stream, the history, and that a second run downloads nothing |
 | `--max-mb N` | largest recording `--download` may pick (default 300) |
-| `--no-discovery` | skip the multicast auto-discovery tests of the new live suite, for example on a VPN or an isolated Wi-Fi network. The original integration tests also use multicast, so add `--skip-legacy` too |
-| `--skip-legacy` | skip `tests.test_fetchtv_integration`, the original live tests (downloads are mocked and most results are not asserted) |
+| `--no-discovery` | skip the multicast auto-discovery tests, for example on a VPN or an isolated Wi-Fi network |
 | `--offline-only`, `--skip-offline` | run only the offline tests, or only the live ones |
 | `--report FILE`, `-q` | log file name, shorter output |
 

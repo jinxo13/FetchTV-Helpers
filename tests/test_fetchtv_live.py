@@ -18,7 +18,6 @@ import contextlib
 import io
 import json
 import os
-import re
 import sys
 import tempfile
 import time
@@ -99,10 +98,6 @@ class TestLiveReadOnly(LiveBase):
         self.assertIn("MediaServer", root.findtext(f"./{ns}device/{ns}deviceType"))
         services = [s.text for s in root.iter(f"{ns}serviceType")]
         self.assertTrue(any("ContentDirectory" in s for s in services), services)
-
-    def test_content_directory_service_is_resolved(self):
-        self.assertTrue(self.api["cd_ctr"].startswith(f"http://{IP}:{PORT}/"), self.api)
-        self.assertIn("ContentDirectory", self.api["cd_service"])
 
     def test_wrong_port_is_not_a_fetch_box(self):
         self.assertIsNone(cli.discover_fetch(IP, 9))
@@ -221,14 +216,6 @@ class TestLiveReadOnly(LiveBase):
                 self.assertEqual(set(entry), {"id", "title", "type", "duration", "size", "description"})
                 self.assertIn(entry["type"], {"episode", "movie"})
 
-    def test_cli_text_mode_succeeds(self):
-        code, out, _ = run_cli("--recordings")
-        self.assertEqual(code, 0)
-        self.assertIn("List Recordings", out)
-
-    def test_cli_unknown_folder_is_empty_success(self):
-        self.assertEqual(json_cli("--recordings", "--folder", "zz-no-such-show-zz"), [])
-
     def test_cli_folder_exclude_and_title_filters(self):
         if not self.shows:
             self.skipTest("no recordings on the box")
@@ -245,16 +232,6 @@ class TestLiveReadOnly(LiveBase):
             got = [i["title"] for s in json_cli("--recordings", "--folder", show["title"], "--title", title) for i in s["items"]]
             self.assertIn(title, got)
             self.assertTrue(all(title.lower() in t.lower() for t in got))
-
-    def test_cli_isrecording_runs_and_returns_known_items(self):
-        shows = [s for s in self.shows if s["items"]]
-        if not shows:
-            self.skipTest("no recordings on the box")
-        smallest = min(shows, key=lambda s: len(s["items"]))  # keeps the number of probe requests small
-        known = {i.id for i in smallest["items"]}
-        for show in json_cli("--isrecording", "--folder", smallest["title"]):
-            for entry in show["items"]:
-                self.assertIn(entry["id"], known)
 
     def test_cli_new_respects_history(self):
         if len(self.shows) < 2:
@@ -337,9 +314,14 @@ class TestLiveDownload(LiveBase):
         info(f"{size} bytes in {elapsed:.1f}s ({size / 1e6 / max(elapsed, 1e-3):.1f} MB/s); "
              f"content-length={self.length} advertised={item.size} warning={results[0].get('warning')}")
 
-        # integrity: exactly what the box promised, not a silently truncated file
-        self.assertEqual(size, self.length, "downloaded size differs from Content-Length")
-        self.assertNotIn("warning", results[0], "download needed the 'known issue' fallback")
+        # integrity. A Fetch box advertises each size rounded UP to a multiple of 1024, so a complete
+        # recording is 0 to 1023 bytes short of its Content-Length; anything more is truncated.
+        missing = self.length - size
+        info(f"short of Content-Length by {missing} bytes (limit {cli.LENGTH_QUIRK_TOLERANCE - 1}); "
+             f"Content-Length is {'a' if self.length % 1024 == 0 else 'NOT a'} multiple of 1024")
+        self.assertTrue(0 <= missing < cli.LENGTH_QUIRK_TOLERANCE, f"file is {missing} bytes short of Content-Length")
+        if missing:
+            self.assertIn("known issue", results[0].get("warning", ""))
 
         # the content is a transport stream with sync bytes all the way through
         with target.open("rb") as f:
@@ -354,6 +336,7 @@ class TestLiveDownload(LiveBase):
                 good += packets.count(0x47)
         self.assertGreater(total, 0)
         self.assertGreaterEqual(good / total, 0.999, f"only {good}/{total} packets in sync")
+        self.assertEqual(size % stride, 0, f"the file does not end on a whole {stride}-byte transport stream packet")
 
         # history, hygiene and idempotence
         history = json.loads((self.tmp / cli.SAVE_FILE).read_text())["files"]

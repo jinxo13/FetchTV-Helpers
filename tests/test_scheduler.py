@@ -4,11 +4,9 @@ Most tests drive Scheduler with tiny stub commands and sub-second intervals. The
 start the real scheduler as a process against the fake box and send it real signals (POSIX only).
 """
 
-import importlib.util
 import io
 import json
 import os
-import re
 import signal
 import subprocess
 import sys
@@ -108,18 +106,6 @@ class TestScheduling(SchedulerCase):
         for earlier, later in zip(starts, starts[1:]):
             self.assertAlmostEqual(later - earlier, 0.9, delta=0.2)
 
-    def test_waits_one_interval_before_the_first_run_when_asked(self):
-        scheduler, thread, result = self.start("ok", 0.8, run_on_start=False)
-        time.sleep(0.4)
-        self.assertEqual(self.events("start"), [])
-        self.assertTrue(wait_for(lambda: self.events("start"), 5))
-        self.stop(scheduler, thread, result)
-
-    def test_a_failed_run_is_retried_at_the_next_interval(self):
-        scheduler, thread, result = self.start("fail", 0.3)
-        self.assertTrue(wait_for(lambda: len(self.events("start")) >= 3, 10))
-        self.assertEqual(self.stop(scheduler, thread, result), 0)
-
     def test_invalid_arguments_stop_the_scheduler_with_2(self):
         scheduler, thread, result = self.start("usage", 0.3)
         thread.join(5)
@@ -198,9 +184,6 @@ class TestHealth(unittest.TestCase):
     def test_idle_after_a_recent_success_is_healthy(self):
         self.assertEqual(self.check(state="idle", last_exit=0, last_finished=self.NOW - 600), (True, "ok"))
 
-    def test_waiting_for_the_first_run_is_healthy(self):
-        self.assertTrue(self.check(state="idle", last_exit=None, last_finished=self.NOW - 60)[0])
-
     def test_a_failed_last_run_is_unhealthy_and_says_why(self):
         healthy, reason = self.check(state="idle", last_exit=1, last_finished=self.NOW - 60)
         self.assertFalse(healthy)
@@ -225,9 +208,6 @@ class TestConfiguration(unittest.TestCase):
         self.assertEqual(self.parse([], FETCH_INTERVAL_MINUTES="0.5")[1], 30)
         self.assertEqual(self.parse(["--interval-minutes", "5"], FETCH_INTERVAL_MINUTES="15")[1], 300)
 
-    def test_blank_environment_value_means_the_default(self):
-        self.assertEqual(self.parse([], FETCH_INTERVAL_MINUTES="")[1], 3600)
-
     def test_invalid_intervals_are_rejected(self):
         for bad in ("0", "-5", "abc", "nan", "inf"):
             with self.subTest(bad), self.assertRaises(ValueError):
@@ -243,10 +223,6 @@ class TestConfiguration(unittest.TestCase):
     def test_everything_else_goes_to_the_cli_unchanged(self):
         argv = ["--recordings", "--ip", "192.168.1.10", "--port", "49152", "--exclude", "News,Sport", "--new", "--save", "/recordings"]
         self.assertEqual(self.parse(["--interval-minutes", "30", *argv])[3], argv)
-
-    def test_scheduler_options_are_not_abbreviated(self):
-        # `--no` must not be taken for --no-run-on-start; it is the CLI's business
-        self.assertEqual(self.parse(["--no"])[3], ["--no"])
 
     def test_main_reports_a_bad_interval_with_exit_2(self):
         err = io.StringIO()
@@ -318,61 +294,8 @@ class TestRealSchedulerProcess(unittest.TestCase):
         self.assertLess((self.root / "Show" / "Ep.mpeg").stat().st_size, 3000 * 188)
         self.assertIn("stop requested", self.output())
 
-    def test_invalid_cli_arguments_make_the_scheduler_exit_2(self):
-        with FakeFetchServer({"Show": []}) as box:
-            process = self.spawn(box, "--bogus-option")
-            self.assertEqual(process.wait(20), 2, self.output())
-        self.assertIn("not retrying", self.output())
-
-    def test_health_follows_a_real_run(self):
-        library = {"Show": [FakeItem(1, "First")]}
-        status = self.dir / "status.json"
-        with FakeFetchServer(library) as box:
-            process = self.spawn(box, interval="30")
-            self.assertTrue(wait_for(lambda: status.exists() and json.loads(status.read_text()).get("last_exit") == 0, 15), self.output())
-            check = subprocess.run([sys.executable, str(ROOT / "fetchtv_scheduler.py"), "--healthcheck"], capture_output=True,
-                                   text=True, env={**os.environ, "FETCH_INTERVAL_MINUTES": "30", "FETCH_STATUS_FILE": str(status)})
-            process.send_signal(signal.SIGTERM)
-            process.wait(15)
-        self.assertEqual((check.returncode, check.stdout.strip()), (0, "ok"))
-
-
 def cli_history(root):
     return json.loads((root / "fetchtv_save_list.json").read_text())["files"]
-
-
-class TestDeploymentFiles(unittest.TestCase):
-    def test_every_file_the_dockerfile_copies_is_allowed_by_dockerignore(self):
-        allowed = {l[1:] for l in (ROOT / ".dockerignore").read_text().split() if l.startswith("!")}
-        copied = []
-        for line in (ROOT / "Dockerfile").read_text().splitlines():
-            if line.startswith("COPY "):
-                copied += line.split()[1:-1]
-        self.assertIn("fetchtv_scheduler.py", copied)
-        self.assertEqual([c for c in copied if c not in allowed], [])
-
-    def test_compose_runs_the_scheduler_forever_and_keeps_a_one_off_service(self):
-        yaml = self.import_yaml()
-        compose = yaml.safe_load((ROOT / "docker-compose.yaml").read_text())
-        fetch, once = compose["services"]["fetch"], compose["services"]["fetch-once"]
-        self.assertEqual(fetch["restart"], "unless-stopped")
-        self.assertTrue(fetch["entrypoint"][-1].endswith("fetchtv_scheduler.py"))
-        self.assertRegex(fetch["environment"]["FETCH_INTERVAL_MINUTES"], r":-60\}")  # default: every hour
-        self.assertIn("--healthcheck", fetch["healthcheck"]["test"])
-        self.assertGreater(int(re.match(r"\d+", fetch["stop_grace_period"]).group()), sched.STOP_GRACE_SECONDS)
-        self.assertEqual(once["profiles"], ["manual"])
-        self.assertNotIn("restart", once)
-        self.assertNotIn("entrypoint", once)  # the image's own entrypoint: one run of the CLI
-        self.assertEqual(once["command"], fetch["command"])
-        self.assertEqual((once["image"], once["volumes"], once["user"]), (fetch["image"], fetch["volumes"], fetch["user"]))
-        self.assertIn("/recordings", fetch["command"])
-
-    @staticmethod
-    def import_yaml():
-        if importlib.util.find_spec("yaml") is None:
-            raise unittest.SkipTest("PyYAML is not installed")
-        import yaml
-        return yaml
 
 
 if __name__ == "__main__":

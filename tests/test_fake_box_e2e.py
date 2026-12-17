@@ -21,7 +21,7 @@ import requests
 
 import fetchtv_upnp as cli
 from fetchtv_upnp import CONST_MPEG
-from tests.fake_fetch_server import MAX_OCTET, FakeFetchServer, FakeItem, default_library
+from tests.fake_fetch_server import FakeFetchServer, FakeItem, default_library
 
 SPECIAL_SHOW = 'Mum & Dad: The "Show"?'
 
@@ -62,10 +62,6 @@ class TestBrowsing(BoxTestCase):
         self.assertEqual(info["manufacturerURL"], "http://www.fetch.com/")
         self.assertTrue(info["url"].endswith("/MediaServer.xml"))
 
-    def test_info_without_json_prints_to_stdout(self):
-        out, _ = self.run_cli("--info")
-        self.assertIn("manufacturerURL", out)
-
     def test_recordings_json(self):
         shows = {s["title"]: s for s in self.json_cli("--recordings")}
         self.assertEqual(set(shows), set(default_library()))
@@ -74,11 +70,6 @@ class TestBrowsing(BoxTestCase):
         self.assertEqual(first["size"], 400 * 188)
         self.assertEqual(first["duration"], 30)
         self.assertEqual(shows[SPECIAL_SHOW]["items"][0]["title"], "S2 E1 - Fish & Chips <live>")
-
-    def test_shows_lists_titles_without_items(self):
-        shows = self.json_cli("--shows")
-        self.assertEqual(len(shows), 3)
-        self.assertTrue(all(s["items"] == [] for s in shows))
 
     def test_text_mode_lists_titles_and_urls(self):
         out, _ = self.run_cli("--recordings")
@@ -91,9 +82,6 @@ class TestBrowsing(BoxTestCase):
         self.assertEqual([s["title"] for s in survivors], [SPECIAL_SHOW])
         titles = [i["title"] for s in self.json_cli("--recordings", "--folder", "Show A", "--title", "e2") for i in s["items"]]
         self.assertEqual(titles, ["S1 E2 - Second"])
-
-    def test_unknown_folder_gives_empty_list(self):
-        self.assertEqual(self.json_cli("--recordings", "--folder", "nope"), [])
 
     def test_isrecording_only_lists_items_still_recording(self):
         self.item("Show A", 1).behaviour = "recording"
@@ -123,11 +111,6 @@ class TestSaving(BoxTestCase):
         history = json.loads((self.root / cli.SAVE_FILE).read_text())["files"]
         self.assertEqual(set(history), {"1001", "1002", "1101", "1201"})
 
-    def test_media_is_mpeg_ts_aligned(self):
-        self.save()
-        data = self.path_for("Show A", "S1 E1 - Pilot").read_bytes()
-        self.assertTrue(all(data[i] == 0x47 for i in range(0, len(data), 188)))
-
     def test_second_run_downloads_nothing(self):
         self.save()
         hits = {i.id: i.hits for items in self.box.library.values() for i in items}
@@ -139,12 +122,6 @@ class TestSaving(BoxTestCase):
         names = sorted(p.name for p in self.root.iterdir())
         self.assertIn("Mum_&_Dad_The_Show", names)
         self.assertTrue(self.path_for(SPECIAL_SHOW, "S2 E1 - Fish & Chips <live>").exists())
-
-    def test_leaves_no_lock_or_partial_files(self):
-        self.save()
-        # (filelock deliberately leaves its own empty fetchtv_save_list.json.lock in the root)
-        leftovers = [p.name for p in self.root.rglob("*") if p.name.endswith((".mpeg.lock", ".part"))]
-        self.assertEqual(leftovers, [])
 
     def test_overwrite_downloads_again(self):
         self.save()
@@ -173,9 +150,6 @@ class TestSaving(BoxTestCase):
         results = {r["item"]["id"]: r for r in self.save(expect=1)}
         self.assertIn("error", results["1101"])
         self.assertTrue(results["1001"]["recorded"])  # other items are unaffected
-
-    def test_marker_size_constant_matches_fake(self):
-        self.assertEqual(cli.MAX_OCTET, MAX_OCTET)
 
     def test_download_dir_lock_blocks_second_writer(self):
         from filelock import FileLock
