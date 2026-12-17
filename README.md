@@ -151,7 +151,15 @@ docker compose logs -f fetch
 The `fetch` service keeps running, and starts again after a reboot, until you run
 `docker compose stop`. It looks for new recordings as soon as it starts and then
 every `FETCH_INTERVAL_MINUTES` minutes. Set `FETCH_RUN_ON_START=false` to wait one
-interval first. To change the interval, edit `.env` and run `docker compose up -d`.
+interval first. To change the interval, edit `.env` and run `docker compose up -d`, which recreates the
+container with the new values. `docker compose restart` does not re-read `.env`.
+
+`.env` only fills in the `${...}` placeholders in `docker-compose.yaml`; the container sees a
+setting only if the compose file's `environment:` passes it on. `FETCH_INTERVAL_MINUTES`,
+`FETCH_RUN_ON_START` and the download settings `FETCHTV_CONNECT_TIMEOUT`, `FETCHTV_READ_TIMEOUT`,
+`FETCHTV_MAX_ATTEMPTS` and `FETCHTV_RETRY_WAIT` (see [Advanced options](#advanced-options)) are
+passed on; leaving one blank uses the default. To check what the container will get, run
+`docker compose config`.
 
 - The interval is measured from the start of one run to the start of the next. Runs
   never overlap: if a run takes longer than the interval, the next one starts when it ends.

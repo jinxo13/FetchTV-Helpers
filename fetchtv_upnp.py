@@ -140,7 +140,9 @@ class Options:
         )
         # Advanced: each can also be set with the environment variable shown, e.g. in docker compose.
         tuning = parser.add_argument_group("advanced options")
-        env = os.environ.get
+        def env(name):  # an empty variable, such as an unset ${VAR:-} in docker compose, counts as not set
+            return os.environ.get(name, "").strip() or None
+
         tuning.add_argument(
             "--connect-timeout", type=_number(float, 0), metavar="SECONDS",
             default=env("FETCHTV_CONNECT_TIMEOUT"),

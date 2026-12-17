@@ -46,6 +46,14 @@ class TestTuningOptions(IntegrityCase):
             flagged = cli.Options(["--recordings", "--read-timeout", "20"])
             self.assertEqual(cli.Transfer.from_options(flagged).read_timeout, 20.0)
 
+    def test_empty_environment_variables_count_as_not_set(self):
+        # docker compose passes "" for a setting left blank in .env
+        blank = {n: "" for n in ("FETCHTV_CONNECT_TIMEOUT", "FETCHTV_READ_TIMEOUT", "FETCHTV_MAX_ATTEMPTS",
+                                 "FETCHTV_RETRY_WAIT", "FETCHTV_DISCOVERY_TIMEOUT", "FETCHTV_BIND")}
+        with patch.dict(os.environ, blank):
+            t = cli.Transfer.from_options(cli.Options(["--recordings"]))
+        self.assertEqual((t.timeout, t.max_attempts, t.retry_wait), ((10, 60), 3, 1.0))
+
     def test_bad_values_are_usage_errors(self):
         for bad in (["--max-attempts", "0"], ["--max-attempts", "1.5"], ["--read-timeout", "0"],
                     ["--connect-timeout", "-1"], ["--retry-wait", "-1"], ["--discovery-timeout", "0"],

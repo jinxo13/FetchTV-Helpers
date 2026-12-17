@@ -1,7 +1,44 @@
+# `fetch` keeps running and looks for new recordings every FETCH_INTERVAL_MINUTES (default 60).
+# `fetch-once` is the same download as a single manual run: docker compose run --rm fetch-once
+#
+# Values in .env only fill in the ${...} placeholders in this file. They reach the program inside the
+# container solely through `environment:` below, so a setting that is not listed there has no effect.
+# After editing .env run `docker compose up -d`: it recreates the container with the new values.
+# `docker compose restart` does not re-read .env.
+x-fetch: &fetch
+  build: .
+  image: fetchtv-helpers:local
+  user: "${FETCH_UID:-1000}:${FETCH_GID:-1000}"
+  volumes:
+    - "${RECORDINGS_DIR:-./recordings}:/recordings"
+  command: ["--recordings", "--ip", "${FETCHTV_IP:?Set FETCHTV_IP in .env}", "--port", "${FETCHTV_PORT:-49152}", "--save", "/recordings", "--json"]
+
+# Optional download tuning; an empty value means the program's own default.
+x-tuning: &tuning
+  FETCHTV_CONNECT_TIMEOUT: "${FETCHTV_CONNECT_TIMEOUT:-}"
+  FETCHTV_READ_TIMEOUT: "${FETCHTV_READ_TIMEOUT:-}"
+  FETCHTV_MAX_ATTEMPTS: "${FETCHTV_MAX_ATTEMPTS:-}"
+  FETCHTV_RETRY_WAIT: "${FETCHTV_RETRY_WAIT:-}"
+
 services:
   fetch:
-    build: .
-    user: "${FETCH_UID:-1000}:${FETCH_GID:-1000}"
-    volumes:
-      - "${RECORDINGS_DIR:-./recordings}:/recordings"
-    command: ["--recordings", "--ip", "${FETCHTV_IP:?Set FETCHTV_IP in .env}", "--port", "${FETCHTV_PORT:-49152}", "--save", "/recordings", "--json", "--folder", "Ghost"]
+    <<: *fetch
+    restart: unless-stopped
+    environment:
+      <<: *tuning
+      FETCH_INTERVAL_MINUTES: "${FETCH_INTERVAL_MINUTES:-60}"
+      FETCH_RUN_ON_START: "${FETCH_RUN_ON_START:-true}"
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "python", "/app/fetchtv_scheduler.py", "--healthcheck"]
+      interval: 5m
+      timeout: 10s
+      retries: 1
+      start_period: 1m
+
+  fetch-once:
+    <<: *fetch
+    profiles: ["manual"]
+    entrypoint: ["python", "/app/fetchtv_upnp.py"]
+    environment:
+      <<: *tuning
