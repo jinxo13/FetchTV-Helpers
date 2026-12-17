@@ -64,9 +64,9 @@ class TestParsing(unittest.TestCase):
         self.assertEqual((item.title, item.description, item.url, item.parent_name), ("T", "d", "http://h/web/7", "Show"))
 
     def test_folder_fields(self):
-        c = ET.fromstring(f'<container {DIDL} id="61" parentID="1"><dc:title>2 Broke Girls</dc:title></container>')
+        c = ET.fromstring(f'<container {DIDL} id="61" parentID="1"><dc:title>Show One</dc:title></container>')
         folder = upnp.Folder(c)
-        self.assertEqual((folder.title, folder.id, folder.parent_id, folder.items), ("2 Broke Girls", "61", "1", []))
+        self.assertEqual((folder.title, folder.id, folder.parent_id, folder.items), ("Show One", "61", "1", []))
 
     def test_item_without_size_attribute_is_tolerated(self):
         # BUG: int("") raises ValueError, which aborts the whole listing for one odd item.
@@ -115,7 +115,7 @@ class TestParseLocations(unittest.TestCase):
         resp = Mock(text=(RESPONSES / "fetch_info.xml").read_text())
         with patch("requests.get", return_value=resp):
             result = upnp.parse_locations(["http://h/MediaServer.xml"])
-        self.assertEqual(result[0].friendlyName, "STB 192.168.1.147")
+        self.assertEqual(result[0].friendlyName, "STB 192.168.1.50")
 
     def test_error_translation(self):
         cases = {
@@ -132,7 +132,7 @@ class TestParseLocations(unittest.TestCase):
 
 class TestGetServices(unittest.TestCase):
     def location(self):
-        return Mock(url="http://192.168.1.83:49152/MediaServer.xml")
+        return Mock(url="http://192.168.1.20:49152/MediaServer.xml")
 
     def test_finds_browse_service(self):
         responses = {
@@ -142,7 +142,7 @@ class TestGetServices(unittest.TestCase):
         }
         with patch("requests.get", side_effect=lambda url, timeout: Mock(text=responses[url.split("49152")[1]])):
             result = upnp.get_services(self.location())
-        self.assertEqual(result["cd_ctr"], "http://192.168.1.83:49152/web/cds_control")
+        self.assertEqual(result["cd_ctr"], "http://192.168.1.20:49152/web/cds_control")
         self.assertEqual(result["cd_service"], "urn:schemas-upnp-org:service:ContentDirectory:1")
         self.assertTrue(result["service_url"].endswith("/web/cds.xml"))
 

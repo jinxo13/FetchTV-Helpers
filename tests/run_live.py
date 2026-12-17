@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Run the offline suite, then the live suite against a real Fetch box.
 
-    py tests\\run_live.py --ip 192.168.1.83                # offline + read-only live tests
-    py tests\\run_live.py --ip 192.168.1.83 --download     # ...plus ONE real (small) download
-    py tests\\run_live.py --ip 192.168.1.83 --no-discovery # skip SSDP multicast tests
+    py tests\\run_live.py --ip 192.168.1.20                # offline + read-only live tests
+    py tests\\run_live.py --ip 192.168.1.20 --download     # ...plus ONE real (small) download
+    py tests\\run_live.py --ip 192.168.1.20 --no-discovery # skip SSDP multicast tests
     py tests\\run_live.py --offline-only
 
 Run it from the repository root. A full log is written to fetchtv_test_report.txt
@@ -72,7 +72,7 @@ def run_stage(name, modules, stream, verbosity):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--ip", default=os.getenv("FETCHTV_IP", "192.168.1.83"))
+    ap.add_argument("--ip", default=os.getenv("FETCHTV_IP"), help="the box (or set FETCHTV_IP)")
     ap.add_argument("--port", type=int, default=int(os.getenv("FETCHTV_PORT", "49152")))
     ap.add_argument("--download", action="store_true", help="also download one small recording to a temp dir")
     ap.add_argument("--max-mb", type=float, default=300, help="largest recording the download test may pick")
@@ -82,6 +82,8 @@ def main():
     ap.add_argument("--report", default="fetchtv_test_report.txt")
     ap.add_argument("-q", "--quiet", action="store_true", help="dots instead of one line per test")
     args = ap.parse_args()
+    if not args.offline_only and not args.ip:
+        ap.error("give the box's address with --ip or FETCHTV_IP (or use --offline-only)")
 
     if hasattr(sys.stdout, "reconfigure"):  # tqdm progress bars use non-ASCII characters
         sys.stdout.reconfigure(errors="replace")

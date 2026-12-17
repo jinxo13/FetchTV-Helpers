@@ -25,11 +25,11 @@ CMD_HELP = '--help'
 URL_DUMMY = 'http://dummy'
 URL_NO_RECORDINGS = 'http://no_recordings'
 
-SHOW_ONE = '2 Broke Girls'
+SHOW_ONE = 'Show One'
 SHOW_ONE_EP_ONE = 'S4 E12'
 SHOW_ONE_EP_TWO = 'S4 E13'
 
-SHOW_TWO = 'Lego Masters'
+SHOW_TWO = 'Brick Builders'
 
 
 def get_file(filename):
@@ -44,7 +44,7 @@ def mock_get(p_url, timeout=0, stream=False):
     result.raw.read1 = Mock(side_effect=[b"12345", b""])
     result.status_code = 200
     # Simulate a recording item
-    if p_url == 'http://192.168.1.147:49152/web/903106340':
+    if p_url == 'http://192.168.1.50:49152/web/903106340':
         result.headers = {'content-length': fetchtv.MAX_OCTET}
     else:
         result.headers = {'content-length': 5}
@@ -172,7 +172,7 @@ class TestGetFetchRecordings(unittest.TestCase):
                                    f'{OPTION_EXCLUDE}="{SHOW_ONE}, {SHOW_TWO}"'])
         results = fetchtv.get_fetch_recordings(fetch_server, options)
         fetchtv.print_recordings(results)
-        self.assertEqual(5, len(results))  # Test data has LEGO Masters and Lego Masters - both are matched
+        self.assertEqual(5, len(results))  # Test data has BRICK Builders and Brick Builders - both are matched
 
 @patch('requests.get', mock_get)
 @patch('requests.post', mock_post)

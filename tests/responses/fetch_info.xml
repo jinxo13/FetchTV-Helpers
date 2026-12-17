@@ -6,7 +6,7 @@
    </specVersion>
    <device>
       <deviceType>urn:schemas-upnp-org:device:MediaServer:1</deviceType>
-      <friendlyName>STB 192.168.1.147</friendlyName>
+      <friendlyName>STB 192.168.1.50</friendlyName>
       <manufacturer>Fetch Technologies Co., Ltd</manufacturer>
       <manufacturerURL>http://www.fetch.com/</manufacturerURL>
       <modelDescription>DLNA1.5 MediaServer</modelDescription>
