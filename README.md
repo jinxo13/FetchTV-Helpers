@@ -58,9 +58,9 @@ fetchtv-upnp --recordings --new
 ```sh
 fetchtv-upnp --isrecording
 ```
-- **Save recordings for the show "2 Broke Girls", with the specified titles**
+- **Save recordings for the show "Show One", with the specified titles**
 ```sh
-fetchtv-upnp --recordings --folder "2 Broke Girls" --title "S4 E12,S4 E13" --save ./recordings
+fetchtv-upnp --recordings --folder "Show One" --title "S4 E12,S4 E13" --save ./recordings
 ```
 - **Save recordings for all new shows except for any shows including the names "News" and "Sport"**
 ```sh

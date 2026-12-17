@@ -55,8 +55,19 @@ class TestParsing(unittest.TestCase):
 
     def test_location_from_fixture(self):
         loc = upnp.Location("http://h/MediaServer.xml", ET.fromstring((RESPONSES / "fetch_info.xml").read_text()))
-        self.assertEqual(loc.manufacturerURL, "http://www.fetch.com/")
-        self.assertEqual(loc.deviceType, "urn:schemas-upnp-org:device:MediaServer:1")
+        self.assertEqual(loc.manufacturer_url, "http://www.fetch.com/")
+        self.assertEqual(loc.device_type, "urn:schemas-upnp-org:device:MediaServer:1")
+        info = loc.info()  # the --info output keeps the UPnP element names
+        self.assertEqual(list(info), ["url", "deviceType", "friendlyName", "manufacturer", "manufacturerURL",
+                                      "modelDescription", "modelName", "modelNumber"])
+        self.assertEqual((info["url"], info["manufacturerURL"]), ("http://h/MediaServer.xml", "http://www.fetch.com/"))
+
+    def test_location_header(self):
+        reply = "HTTP/1.1 200 OK\r\nCACHE-CONTROL: max-age=1800\r\nLOCATION:   http://box:49152/MediaServer.xml \r\n\r\n"
+        self.assertEqual(upnp.location_header(reply), "http://box:49152/MediaServer.xml")
+        self.assertEqual(upnp.location_header("HTTP/1.1 200 OK\r\nlocation: http://a/\r\n"), "http://a/")
+        for reply in ("HTTP/1.1 200 OK\r\nST: x\r\n", "LOCATION:\r\n", "X-LOCATION-INFO: http://no/\r\n", ""):
+            self.assertIsNone(upnp.location_header(reply), reply)
 
     def test_item_fields(self):
         item = upnp.Item(item_xml())
@@ -64,9 +75,9 @@ class TestParsing(unittest.TestCase):
         self.assertEqual((item.title, item.description, item.url, item.parent_name), ("T", "d", "http://h/web/7", "Show"))
 
     def test_folder_fields(self):
-        c = ET.fromstring(f'<container {DIDL} id="61" parentID="1"><dc:title>2 Broke Girls</dc:title></container>')
+        c = ET.fromstring(f'<container {DIDL} id="61" parentID="1"><dc:title>Show One</dc:title></container>')
         folder = upnp.Folder(c)
-        self.assertEqual((folder.title, folder.id, folder.parent_id, folder.items), ("2 Broke Girls", "61", "1", []))
+        self.assertEqual((folder.title, folder.id, folder.parent_id, folder.items), ("Show One", "61", "1", []))
 
     def test_item_without_size_attribute_is_tolerated(self):
         # BUG: int("") raises ValueError, which aborts the whole listing for one odd item.
@@ -115,7 +126,7 @@ class TestParseLocations(unittest.TestCase):
         resp = Mock(text=(RESPONSES / "fetch_info.xml").read_text())
         with patch("requests.get", return_value=resp):
             result = upnp.parse_locations(["http://h/MediaServer.xml"])
-        self.assertEqual(result[0].friendlyName, "STB 192.168.1.147")
+        self.assertEqual(result[0].friendly_name, "STB 192.168.1.50")
 
     def test_error_translation(self):
         cases = {
@@ -132,7 +143,7 @@ class TestParseLocations(unittest.TestCase):
 
 class TestGetServices(unittest.TestCase):
     def location(self):
-        return Mock(url="http://192.168.1.83:49152/MediaServer.xml")
+        return Mock(url="http://192.168.1.20:49152/MediaServer.xml")
 
     def test_finds_browse_service(self):
         responses = {
@@ -142,7 +153,7 @@ class TestGetServices(unittest.TestCase):
         }
         with patch("requests.get", side_effect=lambda url, timeout: Mock(text=responses[url.split("49152")[1]])):
             result = upnp.get_services(self.location())
-        self.assertEqual(result["cd_ctr"], "http://192.168.1.83:49152/web/cds_control")
+        self.assertEqual(result["cd_ctr"], "http://192.168.1.20:49152/web/cds_control")
         self.assertEqual(result["cd_service"], "urn:schemas-upnp-org:service:ContentDirectory:1")
         self.assertTrue(result["service_url"].endswith("/web/cds.xml"))
 

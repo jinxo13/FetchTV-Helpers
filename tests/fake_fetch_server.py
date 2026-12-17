@@ -111,7 +111,7 @@ class FakeFetchServer:
                 host = self.headers.get("Host", f"{outer.host}:{outer.port}")
                 if self.path == "/MediaServer.xml":
                     xml = (RESPONSES / "fetch_info.xml").read_text()
-                    self._send(xml.replace("192.168.1.147", host))
+                    self._send(xml.replace("192.168.1.50", host))
                 elif self.path == "/web/cds.xml":
                     self._send((RESPONSES / "fetch_cds.xml").read_text())
                 elif self.path == "/web/cms.xml":

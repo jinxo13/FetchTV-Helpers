@@ -1,13 +1,13 @@
 """Live tests against a real Fetch box. Opt-in; read-only unless FETCHTV_LIVE_DOWNLOAD=1.
 
     FETCHTV_LIVE_TESTS=1        enable this module (required)
-    FETCHTV_IP=192.168.1.83     the box (required)
+    FETCHTV_IP=192.168.1.20     the box (required)
     FETCHTV_PORT=49152          default 49152
     FETCHTV_LIVE_DISCOVERY=1    also test SSDP multicast auto-discovery
     FETCHTV_LIVE_DOWNLOAD=1     also download ONE small recording into a temp dir and verify it
     FETCHTV_LIVE_MAX_MB=300     largest recording the download test may pick (default 300)
 
-Easiest way to run it:  python tests/run_live.py --ip 192.168.1.83
+Easiest way to run it:  python tests/run_live.py --ip 192.168.1.20
 
 Nothing here modifies the box. The read-only tier only browses and reads the first few KB of
 a few streams. Every assertion is on real behaviour: unlike the older integration module,
