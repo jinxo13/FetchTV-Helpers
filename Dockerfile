@@ -7,5 +7,5 @@ COPY helpers/ helpers/
 COPY fetchtv_upnp.py fetchtv_scheduler.py ./
 USER 1000:1000
 WORKDIR /recordings
-ENTRYPOINT ["python", "/app/fetchtv_upnp.py"]
+ENTRYPOINT ["python", "/app/fetchtv_scheduler.py"]
 CMD ["--help"]

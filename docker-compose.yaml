@@ -4,4 +4,4 @@ services:
     user: "${FETCH_UID:-1000}:${FETCH_GID:-1000}"
     volumes:
       - "${RECORDINGS_DIR:-./recordings}:/recordings"
-    command: ["--recordings", "--ip", "${FETCHTV_IP:?Set FETCHTV_IP in .env}", "--port", "${FETCHTV_PORT:-49152}", "--save", "/recordings", "--json"]
+    command: ["--recordings", "--ip", "${FETCHTV_IP:?Set FETCHTV_IP in .env}", "--port", "${FETCHTV_PORT:-49152}", "--save", "/recordings", "--json", "--folder", "Ghost"]
