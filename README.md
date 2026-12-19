@@ -221,7 +221,6 @@ signals sent to a running process.
 | `test_fake_box_e2e.py` | the command line end to end against the fake box |
 | `test_scheduler.py` | the Docker scheduler: intervals, failures, stopping, health check, and the Docker and compose files |
 | `test_packaging.py` | the program runs without the `tests` folder, as in the Docker image |
-| `test_fetchtv_live.py` | live tests against a real box, skipped unless enabled (see below) |
 | `fake_fetch_server.py` | the fake box itself (not a test) |
 
 A test marked `@unittest.expectedFailure` documents a known bug and is reported as an "expected failure".
@@ -253,46 +252,7 @@ fetchtv-upnp --recordings --ip 127.0.0.1 --port 49199
 fetchtv-upnp --recordings --ip 127.0.0.1 --port 49199 --save ./fake-recordings
 ```
 
-### Live tests
+### Tests against a real box
 
-The live tests need a reachable box with recordings. They use real assertions, so a failing command fails the
-test. Nothing on the box is changed: the default run only browses the library and reads the first few KB of a
-few streams. Run everything, offline tests first, with
-
-```sh
-python tests/run_live.py --ip 192.168.1.10
-```
-
-This checks that the box is reachable, runs the offline tests and the live tests, prints a summary and writes the full log to `fetchtv_test_report.txt`. Exit codes are 0 for success, 1 for
-test failures and 3 when the box cannot be reached.
-
-| Option | Effect |
-| --- | --- |
-| `--port N` | box port (default 49152) |
-| `--download` | also download one small completed recording to a temporary folder and check its size against the box's Content-Length, that it is a valid MPEG transport stream, the history, and that a second run downloads nothing |
-| `--max-mb N` | largest recording `--download` may pick (default 300) |
-| `--no-discovery` | skip the multicast auto-discovery tests, for example on a VPN or an isolated Wi-Fi network |
-| `--offline-only`, `--skip-offline` | run only the offline tests, or only the live ones |
-| `--report FILE`, `-q` | log file name, shorter output |
-
-To run a live module directly, set the variables for the command, on one line in a POSIX shell
-
-```sh
-FETCHTV_LIVE_TESTS=1 FETCHTV_IP=192.168.1.10 python -m unittest tests.test_fetchtv_live -v
-```
-
-or in PowerShell
-
-```powershell
-$env:FETCHTV_LIVE_TESTS = "1"; $env:FETCHTV_IP = "192.168.1.10"
-py -m unittest tests.test_fetchtv_live -v
-```
-
-| Variable | Meaning |
-| --- | --- |
-| `FETCHTV_LIVE_TESTS=1` | enables the live tests (required) |
-| `FETCHTV_IP` | address of the box (required) |
-| `FETCHTV_PORT` | port, default 49152 |
-| `FETCHTV_LIVE_DISCOVERY=1` | also test multicast auto-discovery |
-| `FETCHTV_LIVE_DOWNLOAD=1` | also download one recording, as `--download` |
-| `FETCHTV_LIVE_MAX_MB` | size limit for that download, default 300 |
+The repository holds only the offline tests above. Tests run against a real box, to check its behaviour, are kept
+out of it.
