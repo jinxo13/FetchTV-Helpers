@@ -17,3 +17,19 @@ jobs:
       - run: python -m pip check
       - run: fetchtv-upnp --help
       - run: python -m unittest discover
+
+  windows-launcher:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check first run and reuse from PowerShell
+        shell: powershell
+        run: |
+          .\FetchTV.cmd --help
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\FetchTV.cmd --recordings --folder "Show One" --help
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          .\.venv\Scripts\python.exe -m pip check

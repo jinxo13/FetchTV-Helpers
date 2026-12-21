@@ -7,6 +7,48 @@ the recording on the box.
 
 ## Quick start
 
+### Windows
+
+1. Extract the ZIP with **Extract All** and open the folder containing
+   **FetchTV.cmd**.
+2. Connect your PC to the same home network as your Fetch box and double-click
+   **FetchTV.cmd**.
+3. If Python 3.12 or newer isn't detected, press **Y** to install Python 3.13
+   for your Windows account using WinGet. This accepts the WinGet source and
+   package agreements. Press **N** at either prompt to cancel.
+4. If WinGet is missing or fails, press **Y** at the separate prompt to
+   download Python 3.14.11 directly from python.org. Windows PowerShell
+   checks the Python Software Foundation signature before installing for
+   your account. The launcher continues automatically without changing PATH.
+5. If automatic setup fails, [install Python 3.12 or newer](https://www.python.org/downloads/windows/)
+   and reopen **FetchTV.cmd**.
+
+The first run needs internet access to install dependencies in a local
+`.venv`. It lists recordings and waits for a keypress. Nothing downloads
+from the box until you use `--save`.
+
+To download, type `powershell` in that folder's File Explorer address bar and
+press Enter. Run one command at a time. Replace the example IP with your
+Fetch box's address if automatic discovery fails.
+
+```powershell
+.\FetchTV.cmd --info
+.\FetchTV.cmd --recordings --ip 192.168.1.10
+.\FetchTV.cmd --recordings --folder "Show One" --save ".\recordings"
+.\FetchTV.cmd --recordings --save ".\recordings"
+```
+
+The last command copies all recordings, so check free space first. Run it
+again to skip saved items. Relative paths start in the launcher folder.
+For a different drive, use a quoted path such as `--save "D:\Fetch TV"`.
+You can add `--ip 192.168.1.10` to either download command.
+
+In the examples below, replace `fetchtv-upnp` with `.\FetchTV.cmd`.
+The launcher reuses its environment and checks for changes to
+`requirements.txt`. No activation or PowerShell policy changes are needed.
+
+### Linux and macOS
+
 Use Python 3.12 or newer. From the repository root on Linux or macOS, run
 
 ```sh
@@ -21,10 +63,7 @@ Alternatively
 python fetchtv_upnp.py --recordings --json
 ```
 
-On Windows, create the environment with `py -m venv .venv` and activate it in
-PowerShell with `.\.venv\Scripts\Activate.ps1`. You can also use
-`python -m pip install -r requirements.txt` and run `python fetchtv_upnp.py`
-with the same arguments.
+### Network discovery
 
 Discovery needs multicast access to the box. If it fails, specify the box's
 LAN address with `--ip`. The default port is 49152. Use only trusted devices
