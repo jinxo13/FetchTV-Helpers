@@ -33,3 +33,53 @@ jobs:
           .\FetchTV.cmd --recordings --folder "Show One" --help
           if ($LASTEXITCODE -ne 0) { exit 1 }
           .\.venv\Scripts\python.exe -m pip check
+
+  windows-install:
+    runs-on: windows-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        installer: [winget, direct]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure WinGet is available
+        if: matrix.installer == 'winget'
+        shell: powershell
+        run: |
+          if (!(Get-Command winget.exe -ErrorAction SilentlyContinue)) {
+            Install-Module Microsoft.WinGet.Client -Repository PSGallery -Scope CurrentUser -Force
+            Repair-WinGetPackageManager -Force -Latest
+          }
+          winget.exe --version
+      - name: Install Python through FetchTV.cmd
+        shell: powershell
+        run: |
+          $useWinget = '${{ matrix.installer }}' -eq 'winget'
+          $minor = if ($useWinget) { 13 } else { 14 }
+          $root = "$env:LOCALAPPDATA\Programs\Python"
+          foreach ($path in @('.venv', "$root\Python313\python.exe", "$root\Python314\python.exe")) {
+            if (Test-Path $path) { throw "Unexpected existing installation at $path" }
+          }
+
+          # Restrict executable discovery in this step only. Keep Windows tools
+          # available without the hosted runner's Python or py.exe launcher.
+          $paths = @("$env:SystemRoot\System32", "$env:SystemRoot\System32\WindowsPowerShell\v1.0")
+          if ($useWinget) {
+            $paths += (Get-AppxPackage Microsoft.DesktopAppInstaller).InstallLocation
+          }
+          $env:Path = $paths -join ';'
+          if (Get-Command py.exe,python.exe -ErrorAction SilentlyContinue) { throw 'Python still visible' }
+          if ([bool](Get-Command winget.exe -ErrorAction SilentlyContinue) -ne $useWinget) {
+            throw 'Unexpected WinGet availability'
+          }
+
+          # Supply exactly one consent response. A second prompt must not
+          # silently turn a failed WinGet test into a successful fallback.
+          'Y' | .\FetchTV.cmd --help
+          if ($LASTEXITCODE -ne 0) { throw "Launcher failed with $LASTEXITCODE" }
+          $expected = "$root\Python3$minor"
+          if (!(Test-Path "$expected\python.exe")) { throw "Missing Python in $expected" }
+          .\.venv\Scripts\python.exe -c "import pathlib, sys; print(sys.version, sys.base_prefix); assert sys.version_info[:2] == (3, $minor) and pathlib.Path(sys.base_prefix).samefile(sys.argv[1])" $expected
+          if ($LASTEXITCODE -ne 0) { throw 'Wrong interpreter used for the virtual environment' }
+          .\.venv\Scripts\python.exe -m pip check
