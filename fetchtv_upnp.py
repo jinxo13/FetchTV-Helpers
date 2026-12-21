@@ -5,6 +5,7 @@ import json
 import os
 import re
 import signal
+import socket
 import sys
 import tempfile
 import time
@@ -175,7 +176,7 @@ class Options:
         tuning.add_argument(
             "--bind", type=_ipv4, metavar="LOCAL_IP", default=env("FETCHTV_BIND"),
             help="local IPv4 address (network adapter) to send the SSDP discovery from. "
-            "Not used with --ip ($FETCHTV_BIND)",
+            "Auto-detected on Windows. Not used with --ip ($FETCHTV_BIND)",
         )
         # Legacy command flags accepted an ignored value and had fixed precedence.
         args = [
@@ -504,6 +505,19 @@ def _wanted_items(recording, options, history):
     return items
 
 
+def _windows_bind_address():
+    """Ask the routing table for a likely LAN source without sending a packet."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("192.0.2.1", 9))  # documentation address, no DNS or UDP send
+            address = ipaddress.IPv4Address(probe.getsockname()[0])
+    except (OSError, ValueError):
+        return None
+    if address.is_loopback or address.is_unspecified or address.is_link_local or address.is_multicast:
+        return None
+    return str(address)
+
+
 def discover_fetch(ip=False, port=False, discovery_timeout=None, bind=None):
     """Find the Fetch box: by SSDP multicast discovery, or by connecting straight to an IP.
 
@@ -514,7 +528,15 @@ def discover_fetch(ip=False, port=False, discovery_timeout=None, bind=None):
     direct = bool(ip)
     target = "%s:%i" % (ip, port)
     reasons = []
+    automatic = not direct and not bind and sys.platform == "win32"
+    if automatic:
+        bind = _windows_bind_address()
+        if bind:
+            print_heading("Automatic discovery adapter (--bind)", bind)
     server = _first_fetch_box(_location_urls(direct, target, discovery_timeout, bind), reasons)
+    if not server and automatic and bind:
+        print_heading("Retrying discovery with the default adapter")
+        server = _first_fetch_box(_location_urls(False, target, discovery_timeout, None), reasons)
     if server:
         print_heading("Connected" if direct else "Discovery successful", server.url)
         return server
@@ -643,6 +665,43 @@ def create_item(item):
     }
 
 
+def _format_size(total):
+    if total < 1000:
+        return f"{total} B"
+    for unit in ("KB", "MB", "GB", "TB", "PB"):
+        total /= 1000
+        if total < 1000 or unit == "PB":
+            return f"{total:,.2f} {unit}"
+
+
+def _recording_summary(recordings):
+    count = total = unknown = 0
+    for recording in recordings:
+        for item in recording["items"]:
+            count += 1
+            if 0 < item.size < MAX_OCTET:
+                total += item.size
+            else:
+                unknown += 1
+    return {
+        "recordings": count,
+        "shows": sum(bool(group["items"]) for group in recordings),
+        "total_bytes": total,
+        "total_size": _format_size(total),
+        "unknown_sizes": unknown,
+    }
+
+
+def _summary_text(summary):
+    count = summary["recordings"]
+    unknown = summary["unknown_sizes"]
+    size = summary["total_size"]
+    label = "recording" if count == 1 else "recordings"
+    if unknown:
+        return f"{count:,} {label}, known size {size} ({unknown:,} with unknown size)"
+    return f"{count:,} {label}, estimated total {size}"
+
+
 def print_recordings(recordings):
     if Options.INSTANCE and not Options.INSTANCE.json:
         print_heading("List Recordings")
@@ -652,6 +711,8 @@ def print_recordings(recordings):
             print_item(recording["title"])
             for item in recording["items"]:
                 print_item(f"{item.title} ({item.url})", level=2)
+        if not Options.INSTANCE.shows:
+            print_heading("Summary", _summary_text(_recording_summary(recordings)))
     else:
         output = []
         for recording in recordings:
@@ -661,6 +722,8 @@ def print_recordings(recordings):
             )
             for item in recording["items"]:
                 items.append(create_item(item))
+        if Options.INSTANCE and Options.INSTANCE.recordings and not Options.INSTANCE.shows:
+            output = {"summary": _recording_summary(recordings), "recordings": output}
         output = json.dumps(output, indent=2, sort_keys=False)
         print(output)
         return output

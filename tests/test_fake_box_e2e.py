@@ -63,7 +63,7 @@ class TestBrowsing(BoxTestCase):
         self.assertTrue(info["url"].endswith("/MediaServer.xml"))
 
     def test_recordings_json(self):
-        shows = {s["title"]: s for s in self.json_cli("--recordings")}
+        shows = {s["title"]: s for s in self.json_cli("--recordings")["recordings"]}
         self.assertEqual(set(shows), set(default_library()))
         first = shows["Show A"]["items"][0]
         self.assertEqual(first["id"], "1001")
@@ -71,16 +71,42 @@ class TestBrowsing(BoxTestCase):
         self.assertEqual(first["duration"], 30)
         self.assertEqual(shows[SPECIAL_SHOW]["items"][0]["title"], "S2 E1 - Fish & Chips <live>")
 
+    def test_json_summary_after_filtering(self):
+        result = self.json_cli("--recordings", "--title", "Pilot")
+        self.assertEqual(result["summary"], {
+            "shows": 1, "recordings": 1, "total_bytes": 75200,
+            "total_size": "75.20 KB", "unknown_sizes": 0,
+        })
+        empty = self.json_cli("--recordings", "--folder", "missing")
+        self.assertEqual(empty["recordings"], [])
+        self.assertEqual(empty["summary"]["total_bytes"], 0)
+        self.assertEqual(empty["summary"]["shows"], 0)
+
     def test_text_mode_lists_titles_and_urls(self):
         out, _ = self.run_cli("--recordings")
         self.assertIn("Show A", out)
         self.assertIn("/web/1001", out)
 
+    def test_summary_counts_only_listed_recordings(self):
+        out, _ = self.run_cli("--recordings", "--folder", "Show A")
+        self.assertIn("Summary: 2 recordings, estimated total 225.60 KB", out)
+        out, _ = self.run_cli("--recordings", "--title", "Pilot")
+        self.assertIn("Summary: 1 recording, estimated total 75.20 KB", out)
+        out, _ = self.run_cli("--recordings", "--folder", "missing")
+        self.assertIn("Summary: 0 recordings, estimated total 0 B", out)
+        out, _ = self.run_cli("--shows")
+        self.assertNotIn("Summary:", out)
+
+    def test_summary_excludes_unknown_and_live_sizes(self):
+        items = [SimpleNamespace(size=n) for n in (0, cli.MAX_OCTET, 2_500_000_000)]
+        self.assertEqual(cli._summary_text(cli._recording_summary([{"items": items}])),
+                         "3 recordings, known size 2.50 GB (2 with unknown size)")
+
     def test_filters_are_case_insensitive_substrings(self):
-        self.assertEqual([s["title"] for s in self.json_cli("--recordings", "--folder", "sHoW a")], ["Show A"])
-        survivors = self.json_cli("--recordings", "--exclude", "show a, SHOW B")
+        self.assertEqual([s["title"] for s in self.json_cli("--recordings", "--folder", "sHoW a")["recordings"]], ["Show A"])
+        survivors = self.json_cli("--recordings", "--exclude", "show a, SHOW B")["recordings"]
         self.assertEqual([s["title"] for s in survivors], [SPECIAL_SHOW])
-        titles = [i["title"] for s in self.json_cli("--recordings", "--folder", "Show A", "--title", "e2") for i in s["items"]]
+        titles = [i["title"] for s in self.json_cli("--recordings", "--folder", "Show A", "--title", "e2")["recordings"] for i in s["items"]]
         self.assertEqual(titles, ["S1 E2 - Second"])
 
     def test_isrecording_only_lists_items_still_recording(self):
@@ -131,7 +157,7 @@ class TestSaving(BoxTestCase):
 
     def test_new_lists_only_unsaved(self):
         self.save("--folder", "Show A")
-        remaining = self.json_cli("--recordings", "--new", "--history-dir", str(self.root))
+        remaining = self.json_cli("--recordings", "--new", "--history-dir", str(self.root))["recordings"]
         self.assertEqual({s["title"] for s in remaining}, {"Show B", SPECIAL_SHOW})
 
     def test_still_recording_item_is_skipped_not_saved(self):
@@ -186,7 +212,7 @@ class TestSaving(BoxTestCase):
         sleep.assert_not_called()
 
     def test_episode_type_is_detected(self):
-        shows = {s["title"]: s for s in self.json_cli("--recordings")}
+        shows = {s["title"]: s for s in self.json_cli("--recordings")["recordings"]}
         self.assertEqual(shows["Show A"]["items"][0]["type"], "episode")
         self.assertEqual(shows["Show B"]["items"][0]["type"], "movie")
 
@@ -211,7 +237,7 @@ class TestPagingDevice(BoxTestCase):
         return {"Show A": [FakeItem(3001, "S1 E1"), FakeItem(3002, "S1 E2"), FakeItem(3003, "S1 E3")]}
 
     def test_paging_device_is_fully_listed(self):
-        shows = self.json_cli("--recordings")
+        shows = self.json_cli("--recordings")["recordings"]
         self.assertEqual(len(shows[0]["items"]), 3)
 
 

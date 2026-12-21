@@ -161,7 +161,7 @@ class TestGetFetchRecordings(unittest.TestCase):
         options = fetchtv.Options([CMD_RECORDINGS, OPTION_JSON])
         results = fetchtv.get_fetch_recordings(fetch_server, options)
         output = fetchtv.print_recordings(results)
-        output = json.loads(output)
+        output = json.loads(output)["recordings"]
         self.assertEqual(8, len(output))
         self.assertEqual(134, len(output[4]['items']))
 

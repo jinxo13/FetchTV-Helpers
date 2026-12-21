@@ -5,7 +5,7 @@ import io
 import os
 import socket
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import fetchtv_upnp as cli
 import helpers.upnp as upnp
@@ -64,6 +64,39 @@ class TestTuningOptions(IntegrityCase):
                 self.assertEqual(raised.exception.code, 2)
 
 class TestDiscoveryOptions(unittest.TestCase):
+    def test_windows_route_probe(self):
+        with patch.object(socket, "socket") as factory:
+            probe = factory.return_value.__enter__.return_value
+            probe.getsockname.return_value = ("192.168.1.45", 1234)
+            self.assertEqual(cli._windows_bind_address(), "192.168.1.45")
+            probe.send.assert_not_called()
+            probe.sendto.assert_not_called()
+            probe.getsockname.return_value = ("127.0.0.1", 1234)
+            self.assertIsNone(cli._windows_bind_address())
+            probe.connect.side_effect = OSError("No route")
+            self.assertIsNone(cli._windows_bind_address())
+
+    @patch.object(cli.sys, "platform", "win32")
+    @patch.object(cli, "_windows_bind_address", return_value="192.168.1.45")
+    @patch.object(upnp, "discover_pnp_locations", return_value=[])
+    def test_windows_auto_bind_and_fallback(self, find, probe):
+        cli.discover_fetch(discovery_timeout=1)
+        self.assertEqual(find.call_args_list, [call(1, "192.168.1.45"), call(1, None)])
+        find.reset_mock()
+        probe.return_value = None
+        cli.discover_fetch()
+        find.assert_called_once_with(None, None)
+
+    @patch.object(cli.sys, "platform", "win32")
+    @patch.object(cli, "_windows_bind_address")
+    @patch.object(upnp, "discover_pnp_locations", return_value=[])
+    def test_explicit_windows_settings_skip_probe(self, find, probe):
+        cli.discover_fetch(bind="10.0.0.5")
+        with patch.object(cli, "_first_fetch_box", return_value=None):
+            cli.discover_fetch(ip="10.0.0.7", port=49152)
+        probe.assert_not_called()
+        find.assert_called_once_with(None, "10.0.0.5")
+
     def test_the_options_reach_discovery(self):
         out = contextlib.redirect_stdout(io.StringIO())
         with out, patch.object(cli.upnp, "discover_pnp_locations", return_value=[]) as find:

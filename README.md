@@ -28,11 +28,12 @@ The first run needs internet access to install dependencies in a local
 from the box until you use `--save`.
 
 To download, type `powershell` in that folder's File Explorer address bar and
-press Enter. Run one command at a time. Replace the example IP with your
-Fetch box's address if automatic discovery fails.
+press Enter. Run one command at a time. Use your PC's IPv4 address for `--bind` and the
+Fetch box's address for `--ip`.
 
 ```powershell
 .\FetchTV.cmd --info
+.\FetchTV.cmd --recordings --bind 192.168.1.100
 .\FetchTV.cmd --recordings --ip 192.168.1.10
 .\FetchTV.cmd --recordings --folder "Show One" --save ".\recordings"
 .\FetchTV.cmd --recordings --save ".\recordings"
@@ -68,9 +69,27 @@ python fetchtv_upnp.py --recordings --json
 Discovery needs multicast access to the box. If it fails, specify the box's
 LAN address with `--ip`. The default port is 49152. Use only trusted devices
 and networks.
-NOTE: Depending on your network configuration you may need to set a `--bind` value to your systems local IP Address for allow discovery to work. 
+
+On Windows, discovery first tries the local IPv4 address Windows would use
+for outbound traffic. If no box responds, it retries with the default multicast
+adapter. A VPN can lead Windows to choose the wrong address. Run `ipconfig`
+and use the IPv4 address under the Wi-Fi or Ethernet adapter connected to
+your Fetch box's network, for example `--bind 192.168.1.100`. An explicit
+`--bind` or `FETCHTV_BIND` skips automatic selection and retry.
 
 ## Browse and download commands
+
+Run `--recordings` without `--save` to see the count and estimated total size
+after filtering. The estimate uses sizes reported by the box (1 GB = 1 billion
+bytes). Unknown sizes are flagged and excluded. To estimate only unsaved
+recordings, use `--recordings --new --history-dir ./recordings` with the
+directory you normally save to.
+
+**JSON format change in 4.0.0.** For `--recordings --json` listings, read the previous
+array from `.recordings`. The new `.summary` object contains `recordings`
+(episode and movie count), `shows` (folders with matching items), `total_bytes`,
+`total_size` (formatted size) and `unknown_sizes` (items excluded from the
+size total). Download results with `--save` keep their existing format.
 
 Replace the example address and directory with your own.
 
@@ -134,7 +153,7 @@ easy way to change them in Docker Compose (`environment:`); a flag on the comman
 | `--max-attempts N` | `FETCHTV_MAX_ATTEMPTS` | 3 | tries per download; a retry starts the file again                   |
 | `--retry-wait SECONDS` | `FETCHTV_RETRY_WAIT` | 1 | wait before the first retry, doubling each time (1 s, 2 s, 4 s ...) |
 | `--discovery-timeout SECONDS` | `FETCHTV_DISCOVERY_TIMEOUT` | 3 | how long to listen for discrovery (SSDP) replies                    |
-| `--bind LOCAL_IP` | `FETCHTV_BIND` | system choice | local IPv4 address (network adapter) to send discovery from         |
+| `--bind LOCAL_IP` | `FETCHTV_BIND` | automatic on Windows, system choice elsewhere | local IPv4 address (network adapter) to send discovery from         |
 
 `--discovery-timeout` and `--bind` only apply to multicast discovery. When `--ip` is used the FetchTV box is contacted
 directly on this IP Address.
