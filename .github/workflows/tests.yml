@@ -25,7 +25,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Build and extract the Windows release ZIP
+        shell: powershell
+        run: |
+          python .github/scripts/build_windows_zip.py
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Expand-Archive FetchTV-Windows.zip -DestinationPath $env:RUNNER_TEMP
       - name: Check first run and reuse from PowerShell
+        working-directory: ${{ runner.temp }}/FetchTV-Helpers
         shell: powershell
         run: |
           .\FetchTV.cmd --help
