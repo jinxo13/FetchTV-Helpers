@@ -77,6 +77,22 @@ and use the IPv4 address under the Wi-Fi or Ethernet adapter connected to
 your Fetch box's network, for example `--bind 192.168.1.100`. An explicit
 `--bind` or `FETCHTV_BIND` skips automatic selection and retry.
 
+### More than one Fetch box
+
+If discovery finds several Fetch boxes, the command stops with exit code 1 and lists
+the `--ip` and `--port` of each one. Run `--info` to see the details of every box
+(with `--json`, an array instead of a single object), then run the command once per
+box, with a separate `--save` folder for each:
+
+```sh
+fetchtv-upnp --recordings --ip 192.168.1.10 --save ./recordings/box1
+fetchtv-upnp --recordings --ip 192.168.1.11 --save ./recordings/box2
+```
+
+Do not share one folder between boxes. Only one save can run per folder, recordings
+with the same show and title are skipped, and the saved history does not record which
+box a recording came from.
+
 ## Browse and download commands
 
 Run `--recordings` without `--save` to see the count and estimated total size
@@ -273,6 +289,7 @@ signals sent to a running process.
 | `test_cli_edge_cases.py` | arguments, history file, filters, file names |
 | `test_downloads.py` | saving, retries, history and existing files, with mocked HTTP |
 | `test_partial_download.py` | the `.lock` / `.err` files and the Content-Length quirk |
+| `test_multiple_boxes.py` | discovery with several Fetch boxes on the network |
 | `test_options.py` | the tuning options: timeouts, attempts, retry wait, discovery timeout and adapter |
 | `test_stream_integrity.py` | no byte is lost, and a short file is never reported complete: the box's size rounding, resets, stalls and retries |
 | `test_interrupts.py` | Ctrl+C, SIGTERM and Ctrl+Break during a download, and recovery on the next run |

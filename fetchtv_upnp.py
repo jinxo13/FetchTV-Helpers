@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from tqdm import tqdm
 from pathlib import Path
 from pprint import pprint
+from urllib.parse import urlparse
 from xml.etree.ElementTree import ParseError
 
 import requests
@@ -526,12 +527,27 @@ def _windows_bind_address():
     return str(address)
 
 
+class MultipleBoxesError(upnp.UpnpError):
+    """Discovery found more than one Fetch box, so the user has to choose; `boxes` holds them all"""
+
+    def __init__(self, boxes):
+        self.boxes = boxes
+        choices = " or ".join(_address_options(box) for box in boxes)
+        super().__init__(f"Found {len(boxes)} Fetch boxes. Choose one with {choices}")
+
+
+def _address_options(box):
+    url = urlparse(box.url)
+    return f"--ip {url.hostname} --port {url.port or 80}"
+
+
 def discover_fetch(ip=False, port=False, discovery_timeout=None, bind=None):
     """Find the Fetch box: by SSDP multicast discovery, or by connecting straight to an IP.
 
     With an explicit IP no discovery happens: the box's description is fetched from that
     address and checked to be a Fetch box. Returns the server, or None. When a direct
     connection fails, the reason (refused, timeout, not a Fetch box) is printed.
+    Raises MultipleBoxesError when discovery finds several boxes, rather than picking one.
     """
     direct = bool(ip)
     target = "%s:%i" % (ip, port)
@@ -541,11 +557,14 @@ def discover_fetch(ip=False, port=False, discovery_timeout=None, bind=None):
         bind = _windows_bind_address()
         if bind:
             print_heading("Automatic discovery adapter (--bind)", bind)
-    server = _first_fetch_box(_location_urls(direct, target, discovery_timeout, bind), reasons)
-    if not server and automatic and bind:
+    boxes = _fetch_boxes(_location_urls(direct, target, discovery_timeout, bind), reasons)
+    if not boxes and automatic and bind:
         print_heading("Retrying discovery with the default adapter")
-        server = _first_fetch_box(_location_urls(False, target, discovery_timeout, None), reasons)
-    if server:
+        boxes = _fetch_boxes(_location_urls(False, target, discovery_timeout, None), reasons)
+    if len(boxes) > 1:
+        raise MultipleBoxesError(boxes)
+    if boxes:
+        server = boxes[0]
         print_heading("Connected" if direct else "Discovery successful", server.url)
         return server
     if direct:
@@ -570,19 +589,26 @@ def _location_urls(direct, target, discovery_timeout, bind):
         return []
 
 
-def _first_fetch_box(location_urls, reasons):
-    """The first location that is a Fetch box, or None; why each other one was not goes into reasons"""
-    for location in location_urls:
+def _fetch_boxes(location_urls, reasons):
+    """The Fetch boxes among the locations; why each other location is not one goes into reasons.
+
+    A box that advertises several descriptions counts once, by its address, and its media
+    server description is the one used.
+    """
+    boxes = {}
+    for location in sorted(location_urls):
         try:
             locations = upnp.parse_locations([location])
-        except upnp.UpnpError as err:
+        except (upnp.UpnpError, requests.RequestException) as err:
             reasons.append(str(err))  # a bad location; keep looking
             continue
         if locations and locations[0].manufacturer_url == FETCH_MANUFACTURER_URL:
-            return locations[0]
-        if locations:
+            host = urlparse(location).hostname
+            if host not in boxes or ":MediaServer:" in (locations[0].device_type or ""):
+                boxes[host] = locations[0]
+        elif locations:
             reasons.append(f"{location} is not a Fetch TV box")
-    return None
+    return list(boxes.values())
 
 
 def save_recordings(recordings, options):
@@ -758,12 +784,26 @@ def install_interrupt_handlers():
             pass
 
 
+def _print_info(info, options):
+    if options.json:
+        print(json.dumps(info))
+    else:
+        pprint(info)
+
+
 def _run(options):
     """Carry out the chosen command; returns the exit status"""
     port = int(options.port or FETCHTV_PORT)
     if not 1 <= port <= 65535:
         raise ValueError("Invalid port")
-    server = discover_fetch(options.ip, port, options.discovery_timeout, options.bind)
+    try:
+        server = discover_fetch(options.ip, port, options.discovery_timeout, options.bind)
+    except MultipleBoxesError as err:
+        if not options.info:
+            raise
+        print_heading("Fetch boxes found", len(err.boxes))
+        _print_info([box.info() for box in err.boxes], options)
+        return 0
     if not server:
         raise upnp.UpnpError(
             f"Unable to connect to a Fetch box at {options.ip}:{port}"
@@ -771,10 +811,7 @@ def _run(options):
             else "Unable to locate Fetch UPnP service"
         )
     if options.info:
-        if options.json:
-            print(json.dumps(server.info()))
-        else:
-            pprint(server.info())
+        _print_info(server.info(), options)
         return 0
     recordings = get_fetch_recordings(server, options)
     if not options.save:
