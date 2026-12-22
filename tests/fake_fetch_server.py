@@ -45,6 +45,7 @@ class FakeItem:
                   rounded UP to a multiple of 1024, and the stream ends short of it
     short_header  Content-Length is `header_extra` bytes more than the stream really holds
     recording     the "still recording" Content-Length marker
+    live_chunked  unknown Browse size and chunked transfer while recording
     truncate      the connection is closed half way, every time
     flaky_once    ... only on the first request          reset_once   a TCP reset half way, first request only
     stall_once    the stream stalls half way, first request only
@@ -63,6 +64,8 @@ class FakeItem:
     @property
     def advertised_size(self):
         """The Content-Length header, which is also the size listed by Browse."""
+        if self.behaviour == "live_chunked":
+            return -1
         if self.behaviour == "kib_rounded":
             return -(-self.size // 1024) * 1024
         if self.behaviour == "short_header":
@@ -228,6 +231,11 @@ class FakeFetchServer:
         body = item.body()
         handler.send_response(200)
         handler.send_header("Content-Type", "video/vnd.dlna.mpeg-tts")
+        if item.behaviour == "live_chunked":
+            handler.send_header("Transfer-Encoding", "chunked")
+            handler.end_headers()
+            handler.wfile.write(b"0\r\n\r\n")
+            return
         if item.behaviour == "recording":
             handler.send_header("Content-Length", str(MAX_OCTET))
             handler.end_headers()

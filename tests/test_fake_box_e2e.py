@@ -114,6 +114,16 @@ class TestBrowsing(BoxTestCase):
         result = self.json_cli("--isrecording")
         self.assertEqual([(s["title"], [i["id"] for i in s["items"]]) for s in result], [("Show A", ["1002"])])
 
+    def test_chunked_live_recording_is_listed_and_skipped(self):
+        self.item("Show B").behaviour = "live_chunked"
+        active = self.json_cli("--isrecording")
+        self.assertEqual([i["id"] for g in active for i in g["items"]], ["1101"])
+        result, = self.save("--folder", "Show B")
+        self.assertFalse(result["recorded"])
+        self.assertIn("recording", result["warning"])
+        self.assertFalse(self.path_for("Show B", "Some Movie").exists())
+        self.assertFalse(cli._active_stream(SimpleNamespace(size=-1), {"content-length": "1024"}))
+
     def test_unreachable_box_fails_cleanly(self):
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):

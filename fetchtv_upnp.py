@@ -366,11 +366,11 @@ def _download_once(item, filename, json_result, transfer):
     then already kept the data received so far."""
     with requests.get(item.url, stream=True, timeout=transfer.timeout) as response:
         response.raise_for_status()
-        total_length = int(response.headers.get("content-length"))
-        if total_length == MAX_OCTET:
+        if _active_stream(item, response.headers):
             _warn(json_result, "Skipping item it's currently recording")
             return False
 
+        total_length = int(response.headers.get("content-length"))
         with PartialDownload(filename) as out:
             try:
                 _copy_stream(response, out, total_length)
@@ -467,11 +467,19 @@ def has_title_match(item, options):
     )
 
 
+def _active_stream(item, headers):
+    """Fetch uses either a sentinel length or an unknown-size, chunked stream."""
+    length = headers.get("content-length")
+    if length is not None:
+        return int(length) == MAX_OCTET
+    # Finished recordings can also have size -1 in Browse. Check the transport too.
+    return headers.get("transfer-encoding", "").strip().lower() == "chunked" and item.size == -1
+
+
 def is_recording(item, transfer=None):
     with requests.get(item.url, stream=True, timeout=(transfer or Transfer()).timeout) as r:
         r.raise_for_status()
-        total_length = int(r.headers.get("content-length", "0"))
-        return total_length == MAX_OCTET
+        return _active_stream(item, r.headers)
 
 
 def filter_recording_items(options, recordings):
