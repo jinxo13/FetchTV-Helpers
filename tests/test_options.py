@@ -92,7 +92,7 @@ class TestDiscoveryOptions(unittest.TestCase):
     @patch.object(upnp, "discover_pnp_locations", return_value=[])
     def test_explicit_windows_settings_skip_probe(self, find, probe):
         cli.discover_fetch(bind="10.0.0.5")
-        with patch.object(cli, "_first_fetch_box", return_value=None):
+        with patch.object(cli, "_fetch_boxes", return_value=[]):
             cli.discover_fetch(ip="10.0.0.7", port=49152)
         probe.assert_not_called()
         find.assert_called_once_with(None, "10.0.0.5")
